@@ -52,8 +52,9 @@ authorization server. Properties that matter:
 - PKCE S256 is required; authorization codes are single-use, short-lived, bound to
   `client_id` and `redirect_uri`, and never survive a restart.
 - `redirect_uri` is validated by parsing, requiring the raw string to equal
-  `https://chatgpt.com` + a `/connector/oauth/<token>` path. ChatGPT mints a new
-  callback per connector, so an exact-match list cannot work — but a string prefix
+  `https://chatgpt.com` + a `/connector/oauth/<token>` path, or
+  `https://oauth-redirect.googleusercontent.com` + a `/r/<token>` path (Gemini).
+  Both mint a new callback per connector, so an exact-match list cannot work — but a string prefix
   would accept `https://chatgpt.com.evil.com/…` and turn `/authorize` into an open
   redirect leaking codes.
 - Approval requires the **bridge token** on a consent page served by your own
@@ -116,6 +117,9 @@ codes, so `redirect_uri` is validated by parsing, never by prefix or substring:
   against that reassembled form rejects a trailing space (`new URL` silently trims
   one), an explicit `:443`, embedded userinfo, an appended query or fragment, a
   host-case change, a scheme downgrade, and dot-segments the parser collapses.
+- Gemini's custom MCP connector callbacks match by the same rule: the string must
+  already equal `https://oauth-redirect.googleusercontent.com` plus `/r/<token>`,
+  with the same token alphabet and length.
 - A rejected value produces a 400 HTML page with no `Location` header, and the page
   does not reflect the rejected string.
 
@@ -222,6 +226,8 @@ Lease contention is handled as a scheduling problem rather than an immediate fat
 `chatgpt_conversation_start` is a separate experimental mutation boundary. The default runtime transport executes only a fixed function in a leased approved `chatgpt.com` tab, optionally opening one exact caller-supplied conversation id for a single continuation, resolves one semantically fingerprinted `submitComposer` action from ChatGPT's mounted shared composer store, and invokes it with a native submit event plus a bounded `text_action`. An optional validated `project_id` selects the first-party Project route; MDB then verifies both that route and the mounted `conversationMode` identify the same Project before submission. Sol effort requests likewise require the mounted `gpt-5-6-thinking` route to retain the mapped thinking effort. It does not type into or click the page, accept caller-selected runtime paths, or expose arbitrary script execution. ChatGPT's runtime owns session/proof generation; MDB observes the matching response handoff, reloads that exact conversation, and accepts only the exact persisted assistant message id. The reload does not submit a second prompt. The bridge refuses caller-supplied authorization, cookie, device, Sentinel, Turnstile, Arkose, proof, and credential fields. Prompt plaintext is centrally removed before both metadata and full audit serialization.
 
 The explicit `raw` transport remains a diagnostic private-request probe and retains the previous fail-closed requirements classification. Runtime mode never falls back to raw or UI automation after an accepted action: if completion cannot be established, it returns `CHATGPT_CONVERSATION_HANDOFF_UNCERTAIN` with any observed conversation identifier so callers do not submit twice. Both transports are byte/event/time bounded and neither implements challenge generation, credential extraction, or proof replay. Because the runtime contract is private and can change without notice, callers must treat `CHATGPT_RUNTIME_CONTRACT_CHANGED` as an expected experimental failure.
+
+Turns started with `wait: false` are recorded as one mode-0600 file per run under `$DATA_DIR/chatgpt-runs/` (newest 100 kept): run status, timestamps, the returned conversation id, and the finished turn's returned payload including assistant text. Prompt plaintext is never written there.
 
 The matching `/experimental/chatgpt/conversation` HTTP route is intentionally narrower than `/mcp`: it requires the static bearer, rejects OAuth tokens, rejects forwarded/tunnel-shaped requests, requires a direct loopback Host/peer, and returns `Cache-Control: no-store`.
 
