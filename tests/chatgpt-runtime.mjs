@@ -40,6 +40,7 @@ function runtimePage({
   clonedModernSelection = false,
   blockedModernWrapper = false,
   differentModernSelection = false,
+  exposeRuntimeStore = true,
 } = {}) {
   let clock = 1_000;
   let submitted = null;
@@ -107,7 +108,7 @@ function runtimePage({
     return: null,
     elementType: function RuntimeStoreOwner() {},
     memoizedProps: {},
-    memoizedState: { memoizedState: runtimeStore, baseState: null, next: null },
+    memoizedState: exposeRuntimeStore ? { memoizedState: runtimeStore, baseState: null, next: null } : null,
   };
   const onCreateNewCompletion = function (e) {
     return typeof e.content === "string" ? e.content.length : undefined;
@@ -486,3 +487,24 @@ for(const [flags,code] of [[{wrappedModernCallback:true,blockedModernWrapper:tru
   assert.equal(result.ok,false);assert.equal(result.error.code,code);assert.equal(page.submitted(),null);
 }
 console.log("Fresh-page wrapper regressions: 5 passed; conflicting models and busy wrappers remain rejected");
+
+// The current composer's Project check must use the mounted state, not the request.
+const modernProjectBase = {modernModelShape:true,primaryComposerFlag:null,modelId:"gpt-5-6-thinking",thinkingEffort:"max"};
+const modernProjectRun = (page, extra = {}) => page.run({prompt:"project preflight",model:"gpt-5-6-thinking",thinkingEffort:"max",projectId,preflightOnly:true,...extra});
+for (const [label, pageFlags, runFlags, expected] of [
+  ["mounted store in the requested Project", {projectId}, {}, "ok"],
+  ["mounted store in a different Project", {projectId, mountedProjectId:"g-p-different-project-id"}, {}, "CHATGPT_RUNTIME_PROJECT_MISMATCH"],
+  ["mounted store outside any Project", {projectId, mountedProjectId:null}, {}, "CHATGPT_RUNTIME_PROJECT_MISMATCH"],
+  ["no store, Project route", {projectId, exposeRuntimeStore:false}, {}, "ok"],
+  ["no store, Project conversation route", {projectId, existingConversationId:"existing-conversation", exposeRuntimeStore:false},
+    {conversationId:"existing-conversation"}, "ok"],
+  ["no store, non-Project conversation route", {existingConversationId:"existing-conversation", exposeRuntimeStore:false},
+    {conversationId:"existing-conversation"}, "CHATGPT_RUNTIME_PROJECT_MISMATCH"],
+]) {
+  const page = runtimePage({...modernProjectBase, ...pageFlags});
+  const result = await modernProjectRun(page, runFlags);
+  if (expected === "ok") assert.equal(result.ok, true, `${label}: ${JSON.stringify(result)}`);
+  else assert.equal(result.error?.code, expected, `${label}: ${JSON.stringify(result)}`);
+  assert.equal(page.submitted(), null, `${label}: preflight must never submit`);
+}
+console.log("Current-composer Project regressions: 6 passed; the mounted Project is observed, not assumed");

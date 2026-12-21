@@ -2477,6 +2477,10 @@ async function pageChatgptRuntimeConversationStart(input) {
   }
 
   const submitCandidates = [];
+  // The current composer submits through its rendered Send button, so its shared
+  // store is read only to OBSERVE the mounted conversation mode for the Project
+  // check, never to choose a submit action.
+  const observedModernModes = [];
   const seenSubmitFunctions = new WeakSet();
   const inspectedContainers = new WeakSet();
   const addSubmitCandidate = (submitComposer, sharedProps) => {
@@ -2492,6 +2496,10 @@ async function pageChatgptRuntimeConversationStart(input) {
     ];
     if (!requiredKeys.every((key) => Object.prototype.hasOwnProperty.call(sharedProps, key))) return;
     seenSubmitFunctions.add(submitComposer);
+    if (modernRuntime) {
+      observedModernModes.push(sharedProps.conversationMode);
+      return;
+    }
     submitCandidates.push({ submitComposer, sharedProps });
   };
   const inspectContainer = (value, depth = 0) => {
@@ -2517,7 +2525,8 @@ async function pageChatgptRuntimeConversationStart(input) {
   const seenFibers = new Set();
   const fiberStack = rootFiber ? [rootFiber] : [];
   let traversedFiberCount = 0;
-  while (!modernRuntime && fiberStack.length > 0 && traversedFiberCount < 50_000 && submitCandidates.length < 10) {
+  while ((!modernRuntime || projectId !== null) && fiberStack.length > 0 && traversedFiberCount < 50_000
+    && submitCandidates.length < 10 && observedModernModes.length < 10) {
     const current = fiberStack.pop();
     if (!current || seenFibers.has(current)) continue;
     seenFibers.add(current);
@@ -2594,6 +2603,26 @@ async function pageChatgptRuntimeConversationStart(input) {
       return { accepted: true, completion };
     };
 
+    // Observed Project binding for the Project check below, never the request's.
+    // Prefer the mounted store; every observed store must agree. Without a store,
+    // fall back to the loaded route, whose first /g/ segment is the Project id or,
+    // inside a Project conversation, the id followed by "-<slug>". Anything else
+    // yields no Project, so a mismatch fails closed.
+    let observedConversationMode = { kind: "primary_assistant" };
+    if (projectId !== null) {
+      if (observedModernModes.length > 0) {
+        const gizmoIds = new Set(observedModernModes.map((mode) =>
+          mode && mode.kind === "gizmo_interaction" && typeof mode.gizmo_id === "string" ? mode.gizmo_id : null));
+        const [gizmoId] = gizmoIds;
+        if (gizmoIds.size === 1 && gizmoId) observedConversationMode = { kind: "gizmo_interaction", gizmo_id: gizmoId };
+        else observedConversationMode = null;
+      } else {
+        const routeProject = location.pathname.match(/^\/g\/([^/]+)\/(?:project$|c\/)/)?.[1] || null;
+        if (routeProject === projectId || (routeProject && routeProject.startsWith(projectId + "-"))) {
+          observedConversationMode = { kind: "gizmo_interaction", gizmo_id: projectId };
+        }
+      }
+    }
     submitCandidates.push({
       submitComposer: domSubmitComposer,
       runtimeAction: "dom-composer:send",
@@ -2603,9 +2632,7 @@ async function pageChatgptRuntimeConversationStart(input) {
         conversation: null,
         composerController: modelContext.props.composerController || {},
         isNewThread: expectedConversationId === null,
-        conversationMode: projectId === null
-          ? { kind: "primary_assistant" }
-          : { kind: "gizmo_interaction", gizmo_id: projectId },
+        conversationMode: observedConversationMode,
         availableSystemHints: [],
         submitComposer: domSubmitComposer,
       },

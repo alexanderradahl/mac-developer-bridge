@@ -29,6 +29,16 @@
 - Fixed MDB workspace lease reuse races: long ChatGPT turns keep retrying transient heartbeat failures, stale non-idle leases are retained until a hard bound, and release/reclaim waits for the extension idle navigation to actually commit before making a tab reusable.
 ## Unreleased
 
+### Review fixes
+
+- Lower the `chrome_set_file_input` image and CSV cap from 1 MiB to 640 KiB. Base64
+  grew a 1 MiB file to about 1.4 MB, past Chrome's 1 MiB limit on messages from a
+  native host, so Chrome dropped the connection instead of selecting the file. The
+  native host now also cancels any request over that limit before dispatch.
+- Check the current ChatGPT composer's Project against the mounted composer store, or
+  the loaded route when no store is found, instead of the requested Project, which
+  made the mismatch check always pass.
+
 ### Gemini connector callbacks
 
 - Accept Gemini's custom MCP connector OAuth callback,
