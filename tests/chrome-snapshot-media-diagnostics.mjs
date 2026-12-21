@@ -307,6 +307,6 @@ assert.match(source, /resourceTimingLimit = 60/);
 assert.match(source, /roots\.length >= 512/);
 assert.match(source, /entry\.depth >= 16/);
 assert.match(source, /observedElements\.length >= 20000/);
-assert.match(source, /LOADED_EXTENSION_BUILD_ID = "browser-render-bootstrap-20261115\.5"/);
+assert.match(source, /LOADED_EXTENSION_BUILD_ID = "observed-control-selector-20261127\.1"/);
 
 console.log("chrome-snapshot-media-diagnostics: bounds, privacy, and passive-read checks passed");

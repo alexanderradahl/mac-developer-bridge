@@ -345,7 +345,7 @@ assert.match(source, /const MAX_ACTIVE_VIDEO_FILE_TRANSFERS = 2;/);
 assert.match(source, /activeVideoTransferCount >= MAX_ACTIVE_VIDEO_FILE_TRANSFERS/);
 assert.match(source, /extensionReloadReserved = true;/);
 assert.match(source, /countActiveVideoFileTransfers\(\)/);
-assert.match(source, /LOADED_EXTENSION_BUILD_ID = "browser-render-bootstrap-20261115\.5"/);
+assert.match(source, /LOADED_EXTENSION_BUILD_ID = "observed-control-selector-20261127\.1"/);
 assert.match(source, /selector.length > 10000/);
 for (const phase of ["Begin", "Chunk", "Commit", "Abort"]) {
   assert.ok(source.includes('case "tabs.videoFile' + phase + '":'));
