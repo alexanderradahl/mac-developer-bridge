@@ -106,7 +106,7 @@ try {
   const localPath = await write("reviewed.csv", basicBytes);
   const valid = { localPath, mimeType: "text/csv", expectedSha256: hash(basicBytes) };
   await scenario("prepare-preserves-exact-reviewed-bytes", async () => {
-    assert.equal(MAX_CHROME_CSV_FILE_BYTES, 1_048_576);
+    assert.equal(MAX_CHROME_CSV_FILE_BYTES, 655_360);
     const prepared = await prepareChromeCsvFile(valid);
     assert.equal(prepared.name, "reviewed.csv"); assert.equal(prepared.mimeType, "text/csv");
     assert.equal(prepared.size, basicBytes.length); assert.equal(prepared.sha256, hash(basicBytes));
@@ -157,7 +157,12 @@ try {
     const bytes = Buffer.from("a,b\n" + "x".repeat(MAX_CHROME_CSV_FILE_BYTES - 7) + ",y\n");
     assert.equal(bytes.length, MAX_CHROME_CSV_FILE_BYTES);
     const prepared = await prepareChromeCsvFile({ ...valid, localPath: await write("exact-cap.csv", bytes), expectedSha256: hash(bytes) });
-    assert.ok(Buffer.byteLength(JSON.stringify({ method: "tabs.setFileInput", args: { tabId: 1, selector: "#csv", expectedDocumentId: "test_document", file: prepared } })) < 2 * 1024 * 1024);
+    const file = prepared;
+    const envelope = { type: 'request', id: 'x'.repeat(64), method: 'tabs.setFileInput',
+      args: { tabId: 2_147_483_647, selector: '\u0001'.repeat(10_000), expectedDocumentId: 'd'.repeat(128), file },
+      allowedUrlPatterns: ['https://*.example.com/*'], deadlineMs: Date.now(), connectionGeneration: 1, fingerprint: 'f'.repeat(64) };
+    assert.ok(Buffer.byteLength(JSON.stringify(envelope)) <= 1024 * 1024,
+      "The maximum payload, worst-case selector and request metadata fit Chrome's 1 MiB host-to-extension limit");
   });
   const oversized = Buffer.from("a,b\n" + "x".repeat(MAX_CHROME_CSV_FILE_BYTES - 6) + ",y\n");
   await rejected("one-byte-over-cap", { ...valid, localPath: await write("over-cap.csv", oversized), expectedSha256: hash(oversized) });
@@ -312,7 +317,7 @@ try {
     const source = await fs.readFile(path.join(root, "bridge.mjs"), "utf8");
     const start = source.indexOf("function auditSafeArguments("), end = source.indexOf("\n}", start);
     const audit = vm.runInNewContext("(" + source.slice(start, end + 2) + ")", { Buffer, crypto,
-      MAX_CHROME_CSV_FILE_BYTES, MAX_CHROME_IMAGE_FILE_BYTES: 1024 * 1024, MAX_CHROME_VIDEO_FILE_BYTES: 128 * 1024 * 1024 });
+      MAX_CHROME_CSV_FILE_BYTES, MAX_CHROME_IMAGE_FILE_BYTES: 640 * 1024, MAX_CHROME_VIDEO_FILE_BYTES: 128 * 1024 * 1024 });
     const file = csv(basicBytes);
     for (const args of [
       { tab_id: 1, selector: "#csv", expected_document_id: "test_document", local_path: localPath,

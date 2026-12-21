@@ -70,7 +70,7 @@ async function rejected(name, args, expectedCode) {
   });
 }
 try {
-  assert.equal(MAX_CHROME_IMAGE_FILE_BYTES, 1_048_576, 'The upload cap must fit the existing native envelope');
+  assert.equal(MAX_CHROME_IMAGE_FILE_BYTES, 655_360, "The upload cap must fit Chrome's 1 MiB native message after base64");
   for (const [name, mimeType, bytes] of [['logo.png', 'image/png', png], ['logo.jpg', 'image/jpeg', jpeg], ['logo.webp', 'image/webp', webp]]) {
     const localPath = await write(name, bytes);
     await scenario(`prepare-${mimeType}`, async () => {
@@ -116,8 +116,11 @@ try {
   await scenario('exact-byte-cap-and-transport-budget', async () => {
     const file = await prepareChromeImageFile({ ...valid, localPath: exactCap, expectedSha256: hash(exactCapBytes) });
     assert.equal(file.size, MAX_CHROME_IMAGE_FILE_BYTES);
-    assert.ok(Buffer.byteLength(JSON.stringify({ method: 'set_file_input', params: { tabId: 1, selector: '#logo-file', file } })) < 2 * 1024 * 1024,
-      'The maximum payload plus metadata fits the existing 2 MiB native socket request cap');
+    const envelope = { type: 'request', id: 'x'.repeat(64), method: 'tabs.setFileInput',
+      args: { tabId: 2_147_483_647, selector: '\u0001'.repeat(10_000), expectedDocumentId: 'd'.repeat(128), file },
+      allowedUrlPatterns: ['https://*.example.com/*'], deadlineMs: Date.now(), connectionGeneration: 1, fingerprint: 'f'.repeat(64) };
+    assert.ok(Buffer.byteLength(JSON.stringify(envelope)) <= 1024 * 1024,
+      "The maximum payload, worst-case selector and request metadata fit Chrome's 1 MiB host-to-extension limit");
   });
   const oversizedBytes = Buffer.concat([exactCapBytes, Buffer.from([0])]);
   const oversized = await write('too-large.png', oversizedBytes);

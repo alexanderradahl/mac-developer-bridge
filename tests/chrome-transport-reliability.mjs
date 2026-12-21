@@ -248,6 +248,15 @@ try {
   assert.equal(expired.state, "cancelled_before_dispatch");
   passed("expired absolute deadlines prevent dispatch");
 
+  // Chrome disconnects a host that sends over 1 MiB, so such a request must be
+  // cancelled before dispatch rather than written and left uncertain.
+  await rejection(() => backgroundChromeCall("tabs.click", { tabId: 7, selector: "#" + "x".repeat(1024 * 1024) },
+    grants, options("oversized")), "CHROME_OPERATION_CANCELLED");
+  assert.equal(effects.get("oversized"), undefined);
+  const oversized = await backgroundChromeOperationStatus("oversized", { socketPath: host.socketPath });
+  assert.equal(oversized.state, "cancelled_before_dispatch");
+  passed("a request over Chrome's 1 MiB native message limit is cancelled before dispatch");
+
   // A closed socket races actual journal I/O, not a mocked lifecycle method.
   await new Promise((resolve, reject) => {
     const socket = net.createConnection(host.socketPath);

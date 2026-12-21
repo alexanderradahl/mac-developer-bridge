@@ -523,8 +523,8 @@ function auditSafeArguments(tool, args) {
       expected_document_id: args?.expected_document_id ?? args?.expectedDocumentId,
       mime_type: ["image/png", "image/jpeg", "image/webp", "text/csv"].includes(mimeType) ? mimeType : null,
       expected_sha256: typeof digest === "string" && /^[a-f0-9]{64}$/.test(digest) ? digest : null,
-      image_size: mimeType !== "text/csv" && Number.isSafeInteger(args?.file?.size) && args.file.size <= 1024 * 1024 ? args.file.size : null,
-      csv_size: mimeType === "text/csv" && Number.isSafeInteger(args?.file?.size) && args.file.size <= 1024 * 1024 ? args.file.size : null,
+      image_size: mimeType !== "text/csv" && Number.isSafeInteger(args?.file?.size) && args.file.size <= 640 * 1024 ? args.file.size : null,
+      csv_size: mimeType === "text/csv" && Number.isSafeInteger(args?.file?.size) && args.file.size <= 640 * 1024 ? args.file.size : null,
       operation_id: args?.operation_id,
       local_path: "[REDACTED_LOCAL_IMAGE_PATH]",
     };
@@ -1146,7 +1146,7 @@ const TOOLS = [
   {
     name: "chrome_set_file_input",
     title: "Select one reviewed image or CSV in a Chrome file input",
-    description: "Assign one explicit local PNG, JPEG, WebP image or UTF-8 CSV of at most 1 MiB to an exact observed file input in the expected Chrome document. CSV records must have consistent columns and valid comma-separated quoting; CSV selection requires an empty input. The absolute regular non-symlink file must match the supplied SHA-256, MIME and extension. Sends one synthetic input/change pair without opening a picker, focusing, clicking or submitting. Existing URL grants and profile checks apply. Selection may start the website's own upload; read the resulting page and reconcile the operation ID before further action. Does not prove saved application acceptance.",
+    description: "Assign one explicit local PNG, JPEG, WebP image or UTF-8 CSV of at most 640 KiB to an exact observed file input in the expected Chrome document. CSV records must have consistent columns and valid comma-separated quoting; CSV selection requires an empty input. The absolute regular non-symlink file must match the supplied SHA-256, MIME and extension. Sends one synthetic input/change pair without opening a picker, focusing, clicking or submitting. Existing URL grants and profile checks apply. Selection may start the website's own upload; read the resulting page and reconcile the operation ID before further action. Does not prove saved application acceptance.",
     inputSchema: {
       type: "object",
       properties: {

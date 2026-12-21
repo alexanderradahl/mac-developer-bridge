@@ -33,6 +33,9 @@ const PID_FILE = process.env.MAC_DEV_BRIDGE_CHROME_NATIVE_PID_FILE || path.join(
 const PROFILE_BINDING_FILE = process.env.MAC_DEV_BRIDGE_CHROME_PROFILE_BINDING_FILE || path.join(DATA_DIR, "chrome-background-profile.json");
 const OPERATION_JOURNAL_FILE = path.join(DATA_DIR, "chrome-operation-status.json");
 const MAX_NATIVE_MESSAGE_BYTES = 8 * 1024 * 1024;
+// Chrome disconnects a native host that sends it a message over 1 MiB, which
+// would take every in-flight operation down with it.
+const MAX_HOST_TO_CHROME_MESSAGE_BYTES = 1024 * 1024;
 const MAX_SOCKET_LINE_BYTES = 2 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 45_000;
 const MAX_REQUEST_TIMEOUT_MS = 3_720_000;
@@ -93,7 +96,7 @@ const publicProfileBinding = () => ({
 
 function sendNative(message) {
   const body = Buffer.from(JSON.stringify(message), "utf8");
-  if (body.length > MAX_NATIVE_MESSAGE_BYTES) throw new Error("Native message exceeds the size limit.");
+  if (body.length > MAX_HOST_TO_CHROME_MESSAGE_BYTES) throw new Error("Native message exceeds Chrome's size limit.");
   const header = Buffer.alloc(4);
   header.writeUInt32LE(body.length, 0);
   process.stdout.write(Buffer.concat([header, body]));
@@ -350,6 +353,17 @@ async function dispatchEntry(entry, request) {
       await markUnknown(entry, "cancel-before-dispatch");
       return;
     }
+    const nativeRequest = {
+      type: "request", id: entry.id, method: request.method, args: request.args || {},
+      allowedUrlPatterns: request.allowedUrlPatterns, deadlineMs: entry.deadlineMs,
+      connectionGeneration: entry.connectionGeneration, fingerprint: entry.fingerprint,
+    };
+    // Measured before the dispatched marker: a request Chrome would refuse is
+    // cancelled cleanly instead of reported as an uncertain outcome.
+    if (Buffer.byteLength(JSON.stringify(nativeRequest), "utf8") > MAX_HOST_TO_CHROME_MESSAGE_BYTES) {
+      await markUnknown(entry, "native-message-too-large");
+      return;
+    }
     entry.state = "dispatched";
     entry.stage = "native-dispatch";
     entry.dispatched = true;
@@ -362,11 +376,7 @@ async function dispatchEntry(entry, request) {
       await markUnknown(entry, "cancel-before-dispatch");
       return;
     }
-    sendNative({
-      type: "request", id: entry.id, method: request.method, args: request.args || {},
-      allowedUrlPatterns: request.allowedUrlPatterns, deadlineMs: entry.deadlineMs,
-      connectionGeneration: entry.connectionGeneration, fingerprint: entry.fingerprint,
-    });
+    sendNative(nativeRequest);
   } catch {
     // A write can fail after partially reaching Chrome. Keep the marker and do
     // not turn a transport failure into permission to run the action again.
