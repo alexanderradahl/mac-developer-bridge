@@ -52,7 +52,13 @@ const PUBLIC_URL = /^https?:\/\/[^\s"'\\/?#]+$/.test(PUBLIC_URL_RAW) ? PUBLIC_UR
 // and 9Jf_WtxFPY80 on another — so an exact-match list cannot work: the first
 // connector's URL was hardcoded here and every subsequent connector was rejected
 // with "Unrecognised redirect_uri".
-const DEFAULT_REDIRECT_URIS = ["https://chatgpt.com/connector_platform_oauth_redirect"];
+const DEFAULT_REDIRECT_URIS = [
+  "https://chatgpt.com/connector_platform_oauth_redirect",
+  // Claude Web's custom MCP connector uses one stable, exact OAuth callback.
+  // Keep this as a literal allowlist entry rather than accepting claude.ai
+  // callbacks by host or prefix.
+  "https://claude.ai/api/mcp/auth_callback",
+];
 
 /// True for ChatGPT's per-connector callback shape.
 ///
@@ -74,6 +80,24 @@ function isChatGptCallback(uri) {
   // fragment, a different host case, http instead of https, or dot-segments the
   // parser collapsed. Checking the parsed pieces alone let the space through.
   return uri === `https://chatgpt.com${u.pathname}`;
+}
+
+/// True for Gemini's custom MCP connector callback shape:
+/// `https://oauth-redirect.googleusercontent.com/r/<token>`.
+///
+/// Gemini routes OAuth through Google's redirect service and mints a token per
+/// connector (observed `user_bound_custom-mcp-3716ea8f8a74360f03b7c7bd`), so it
+/// gets the same parse-then-compare-canonical-form treatment as ChatGPT, for the
+/// same reasons: no prefix test, no sloppy variants.
+function isGeminiCallback(uri) {
+  let u;
+  try {
+    u = new URL(uri);
+  } catch {
+    return false;
+  }
+  if (!/^\/r\/[A-Za-z0-9_-]{1,128}$/.test(u.pathname)) return false;
+  return uri === `https://oauth-redirect.googleusercontent.com${u.pathname}`;
 }
 // Appends, never replaces: an operator adding their own value must not be able
 // to silently drop the measured one.
@@ -578,9 +602,10 @@ function allowedRedirect(uri) {
   if (typeof uri !== "string") return null;
   // Exact match first, so an operator-supplied literal keeps working unchanged.
   if (REDIRECT_URIS.includes(uri)) return uri;
-  // Then ChatGPT's per-connector shape. The ORIGINAL string is returned, because
-  // /token must compare byte-for-byte against what /authorize was given.
-  return isChatGptCallback(uri) ? uri : null;
+  // Then the ChatGPT and Gemini per-connector shapes. The ORIGINAL string is
+  // returned, because /token must compare byte-for-byte against what /authorize
+  // was given.
+  return isChatGptCallback(uri) || isGeminiCallback(uri) ? uri : null;
 }
 
 function htmlEscape(s) {

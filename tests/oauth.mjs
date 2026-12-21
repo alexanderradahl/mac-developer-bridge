@@ -28,6 +28,8 @@ const CLIENT_SECRET = "oauth-test-client-secret-0123456789";
 const REDIRECT = "https://chatgpt.com/connector/oauth/7WkU7U_Y2vFg";
 const REDIRECT_ALT = "https://chatgpt.com/connector_platform_oauth_redirect";
 const EXTRA_REDIRECT = "https://client.example/cb";
+// Measured from Gemini's custom MCP connector (rejected before shape support).
+const GEMINI_REDIRECT = "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-3716ea8f8a74360f03b7c7bd";
 
 const FETCH_TIMEOUT_MS = 15_000;
 // 8901 belongs to tests/http.mjs. Every server gets its own port so a socket left
@@ -378,6 +380,21 @@ try {
     ["https://chatgpt.com.evil.example/connector/oauth/7WkU7U_Y2vFg", "suffix-confusable host"],
     ["https://evil.example/connector/oauth/7WkU7U_Y2vFg", "wrong host"],
     [`https://evil.example/?u=${encodeURIComponent(REDIRECT)}`, "allowlisted value smuggled into a query"],
+    [`${GEMINI_REDIRECT}/`, "Gemini: trailing slash"],
+    [`${GEMINI_REDIRECT}?x=1`, "Gemini: appended query"],
+    [`${GEMINI_REDIRECT}#f`, "Gemini: appended fragment"],
+    [`${GEMINI_REDIRECT} `, "Gemini: trailing space"],
+    [`${GEMINI_REDIRECT}/../..`, "Gemini: dot-segment climb"],
+    ["https://oauth-redirect.googleusercontent.com/r/", "Gemini: prefix truncation"],
+    ["https://oauth-redirect.googleusercontent.com/x/user_bound_custom-mcp-1", "Gemini: wrong path segment"],
+    ["https://OAuth-Redirect.googleusercontent.com/r/user_bound_custom-mcp-1", "Gemini: host case change"],
+    ["http://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-1", "Gemini: scheme downgrade"],
+    ["https://oauth-redirect.googleusercontent.com:443/r/user_bound_custom-mcp-1", "Gemini: explicit default port"],
+    ["https://user@oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-1", "Gemini: embedded userinfo"],
+    ["https://oauth-redirect.googleusercontent.com.evil.example/r/user_bound_custom-mcp-1", "Gemini: suffix-confusable host"],
+    ["https://evil.googleusercontent.com/r/user_bound_custom-mcp-1", "Gemini: sibling googleusercontent host"],
+    ["https://chatgpt.com/r/user_bound_custom-mcp-1", "Gemini path on the ChatGPT host"],
+    ["https://oauth-redirect.googleusercontent.com/connector/oauth/7WkU7U_Y2vFg", "ChatGPT path on the Gemini host"],
     [EXTRA_REDIRECT, "not configured on this server"],
     ["[", "value that would throw inside new URL"],
     ["", "empty"],
@@ -406,6 +423,18 @@ try {
     assert.ok(res.text.includes(uri), `${label}: consent page must show the callback it will redirect to`);
   }
   ok("per-connector ChatGPT callbacks are accepted and shown on the consent page");
+
+  // Gemini's custom MCP connectors call back through Google's redirect service with
+  // a per-connector token, so the same shape rule applies.
+  for (const [uri, label] of [
+    [GEMINI_REDIRECT, "observed Gemini connector"],
+    ["https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-0000aaaa1111bbbb2222cccc", "second Gemini connector"],
+  ]) {
+    const { res } = await consent(main, { redirect_uri: uri });
+    assert.equal(res.status, 200, `${label} should reach the consent page, got ${res.status}`);
+    assert.ok(res.text.includes(uri), `${label}: consent page must show the callback it will redirect to`);
+  }
+  ok("per-connector Gemini callbacks are accepted and shown on the consent page");
 
   // --- client_id is compared exactly, before any redirect ------------------
   for (const cid of [null, "", "wrong-client", `${CLIENT_ID}x`, CLIENT_ID.toUpperCase()]) {
@@ -717,6 +746,17 @@ try {
   assert.equal(wrongRedirect.status, 400);
   assert.equal(wrongRedirect.json.error, "invalid_grant");
   ok("/token rejects a redirect_uri that differs from the authorization request");
+
+  const geminiFlow = await getCode(main, { redirect_uri: GEMINI_REDIRECT });
+  // getCode already asserts the code was sent to exactly this callback.
+  const geminiIssued = await exchange(main, {
+    code: geminiFlow.code,
+    code_verifier: geminiFlow.verifier,
+    redirect_uri: GEMINI_REDIRECT,
+  });
+  assert.equal(geminiIssued.status, 200, `Gemini token exchange should succeed, got ${geminiIssued.status}`);
+  assert.ok(geminiIssued.json.access_token, "Gemini token exchange returned no access_token");
+  ok("a Gemini callback completes the full authorize → token exchange");
 
   const badTargetFlow = await getCode(main);
   const badTarget = await exchange(main, {

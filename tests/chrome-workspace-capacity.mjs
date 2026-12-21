@@ -9,7 +9,7 @@ const workerSource = await fs.readFile(path.join(root, "chrome-extension", "serv
 const manifest = JSON.parse(await fs.readFile(path.join(root, "chrome-extension", "manifest.json"), "utf8"));
 const workerVersion = workerSource.match(/const VERSION = "([^"]+)";/)?.[1];
 assert.equal(workerVersion, manifest.version, "service worker and manifest versions should match");
-assert.equal(workerVersion, "0.2.11");
+assert.equal(workerVersion, "0.2.25");
 const helperMatch = workerSource.match(
   /function normalizeWorkspacePoolSize[\s\S]*?\n}\n\n(?=function errorPayload)/,
 );
@@ -222,6 +222,22 @@ const releaseLeaseMatch = workerSource.match(
   /async function releaseWorkspaceTab[\s\S]*?\n}\n\n(?=async function workspaceStatus)/,
 );
 assert.ok(resetWaitMatch && reconcileLeaseMatch && touchLeaseMatch && reserveLeaseMatch && releaseLeaseMatch);
+
+// An idle tab can still be selected in the workspace window.
+{
+  const pool = {groupId: 9, tabIds: [1,2,3], tabs: [
+    {id:1, active:true}, {id:2, active:false}, {id:3, active:false},
+  ], leases: {"2": {leasedAt:1,lastActivityAt:1}}};
+  let saves = 0;
+  const reserve = vm.runInNewContext(reserveLeaseMatch[0] + "\nreserveIdleWorkspaceTab", {
+    mutateWorkspaceState: fn => fn(), reconcileWorkspaceStateUnlocked: async () => pool,
+    saveWorkspaceState: async () => { saves++; },
+  });
+  assert.equal((await reserve()).tab.id, 3);
+  assert.equal((await reserve()).tab, null);
+  assert.equal(saves, 1);
+  assert.equal(pool.leases["1"], undefined);
+}
 
 const leasedTabId = 72;
 const idleUrl = "chrome-extension://test/workspace.html";

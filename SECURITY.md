@@ -52,8 +52,9 @@ authorization server. Properties that matter:
 - PKCE S256 is required; authorization codes are single-use, short-lived, bound to
   `client_id` and `redirect_uri`, and never survive a restart.
 - `redirect_uri` is validated by parsing, requiring the raw string to equal
-  `https://chatgpt.com` + a `/connector/oauth/<token>` path. ChatGPT mints a new
-  callback per connector, so an exact-match list cannot work — but a string prefix
+  `https://chatgpt.com` + a `/connector/oauth/<token>` path, or
+  `https://oauth-redirect.googleusercontent.com` + a `/r/<token>` path (Gemini).
+  Both mint a new callback per connector, so an exact-match list cannot work — but a string prefix
   would accept `https://chatgpt.com.evil.com/…` and turn `/authorize` into an open
   redirect leaking codes.
 - Approval requires the **bridge token** on a consent page served by your own
@@ -116,6 +117,9 @@ codes, so `redirect_uri` is validated by parsing, never by prefix or substring:
   against that reassembled form rejects a trailing space (`new URL` silently trims
   one), an explicit `:443`, embedded userinfo, an appended query or fragment, a
   host-case change, a scheme downgrade, and dot-segments the parser collapses.
+- Gemini's custom MCP connector callbacks match by the same rule: the string must
+  already equal `https://oauth-redirect.googleusercontent.com` plus `/r/<token>`,
+  with the same token alphabet and length.
 - A rejected value produces a 400 HTML page with no `Location` header, and the page
   does not reflect the rejected string.
 

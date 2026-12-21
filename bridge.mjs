@@ -10,9 +10,16 @@ import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
 import { createFederation, consumePersonalApproval } from "./lib/federation.mjs";
-import { backgroundChromeCall, backgroundChromeStatus } from "./lib/chrome-extension-client.mjs";
+import { backgroundChromeCall, backgroundChromeStatus, backgroundChromeOperationStatus, safeChromeDiagnostics } from "./lib/chrome-extension-client.mjs";
 
-const BRIDGE_VERSION = "0.3.0";
+import { prepareChromeImageFile } from "./lib/chrome-image-file.mjs";
+import { prepareChromeCsvFile } from "./lib/chrome-csv-file.mjs";
+import { prepareChromeVideoFile, MAX_CHROME_VIDEO_FILE_BYTES } from "./lib/chrome-video-file.mjs";
+import { transferChromeVideoFile } from "./lib/chrome-video-upload.mjs";
+
+const chromeVideoUploadsInFlight = new Set();
+
+const BRIDGE_VERSION = "0.3.10";
 const SERVER_NAME = "mac-developer-bridge";
 const SERVER_TITLE = "Mac Developer Bridge";
 const MODERN_PROTOCOL = "2026-07-28";
@@ -36,6 +43,9 @@ const DEFAULT_SHELL = process.platform === "darwin" && fs.existsSync("/bin/zsh")
 const SHELL = process.env.MAC_DEV_BRIDGE_SHELL || DEFAULT_SHELL;
 const CODEX_BIN = process.env.CODEX_BIN || "codex";
 const BRIDGE_DIR = path.dirname(fileURLToPath(import.meta.url));
+// Capture once at process startup; later file edits must not change the identity
+// advertised by an already-running bridge.
+const BRIDGE_BUILD_ID = crypto.createHash("sha256").update(fs.readFileSync(fileURLToPath(import.meta.url))).digest("hex");
 
 // Interactive pty sessions. Every limit below is a bound on a publicly reachable
 // endpoint, so each one carries the number it was measured against.
@@ -224,6 +234,22 @@ function optionalBoolean(args, key, fallback = false) {
   if (value === undefined || value === null) return fallback;
   if (typeof value !== "boolean") throw new Error(`'${key}' must be a boolean`);
   return value;
+}
+
+function chromeOperationId(args, { required = false } = {}) {
+  const value = args?.operation_id;
+  if (value === undefined && !required) return undefined;
+  if (typeof value !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$/.test(value)) {
+    throw new Error("'operation_id' must be 8–128 letters, digits, dots, colons, underscores or hyphens, starting with a letter or digit");
+  }
+  return value;
+}
+
+// Chrome failures cross multiple processes. Only typed diagnostics belong in
+// this envelope: never page values, selectors, URLs, response bodies or stacks.
+function safeChromeErrorDetails(details) {
+  const out = safeChromeDiagnostics(details);
+  return Object.keys(out).length ? out : undefined;
 }
 
 function optionalInteger(args, key, fallback, min, max) {
@@ -456,6 +482,57 @@ function redactString(input) {
 // hash prefix keep the record useful for correlating a session without keeping the
 // secret.
 function auditSafeArguments(tool, args) {
+  if (tool === "chrome_paste_content") {
+    // Explicit clipboard content and existing editor text never enter any audit.
+    return {
+      tab_id: args?.tab_id ?? args?.tabId,
+      selector: args?.selector,
+      expected_document_id: args?.expected_document_id ?? args?.expectedDocumentId,
+      mode: args?.mode ?? args?.content?.mode,
+      operation_id: args?.operation_id,
+      html: "[REDACTED_CLIPBOARD_HTML]",
+      plain_text: "[REDACTED_CLIPBOARD_TEXT]",
+      expected_text: "[REDACTED_EXISTING_EDITOR_TEXT]",
+    };
+  }
+  if (tool === "chrome_set_video_input") {
+    // Redact in every audit mode, including internal chunk calls. Never spread
+    // args: file names, local paths and base64/raw bytes must remain private.
+    const mimeType = args?.mime_type ?? args?.file?.mimeType;
+    const digest = args?.expected_sha256 ?? args?.file?.sha256;
+    return {
+      tab_id: args?.tab_id ?? args?.tabId,
+      selector: args?.selector,
+      expected_document_id: args?.expected_document_id ?? args?.expectedDocumentId,
+      mime_type: mimeType === "video/mp4" ? mimeType : null,
+      expected_sha256: typeof digest === "string" && /^[a-f0-9]{64}$/.test(digest) ? digest : null,
+      video_size: Number.isSafeInteger(args?.file?.size) && args.file.size <= MAX_CHROME_VIDEO_FILE_BYTES ? args.file.size : null,
+      chunk_index: Number.isSafeInteger(args?.index) ? args.index : null,
+      operation_id: args?.operation_id,
+      local_path: "[REDACTED_LOCAL_VIDEO_PATH]",
+      file_bytes: "[REDACTED_VIDEO_BYTES]",
+    };
+  }
+  if (tool === "chrome_set_file_input") {
+    // Neither a private local path nor image/CSV bytes belong in any audit mode.
+    const mimeType = args?.mime_type ?? args?.file?.mimeType;
+    const digest = args?.expected_sha256 ?? args?.file?.sha256;
+    return {
+      tab_id: args?.tab_id ?? args?.tabId,
+      selector: args?.selector,
+      expected_document_id: args?.expected_document_id ?? args?.expectedDocumentId,
+      mime_type: ["image/png", "image/jpeg", "image/webp", "text/csv"].includes(mimeType) ? mimeType : null,
+      expected_sha256: typeof digest === "string" && /^[a-f0-9]{64}$/.test(digest) ? digest : null,
+      image_size: mimeType !== "text/csv" && Number.isSafeInteger(args?.file?.size) && args.file.size <= 1024 * 1024 ? args.file.size : null,
+      csv_size: mimeType === "text/csv" && Number.isSafeInteger(args?.file?.size) && args.file.size <= 1024 * 1024 ? args.file.size : null,
+      operation_id: args?.operation_id,
+      local_path: "[REDACTED_LOCAL_IMAGE_PATH]",
+    };
+  }
+  if (tool === "chrome_fill" && typeof args?.value === "string") {
+    const bytes = Buffer.byteLength(args.value, "utf8");
+    return { ...args, value: `[REDACTED ${bytes} bytes]` };
+  }
   if (tool === "pty_write" && typeof args?.data === "string") {
     const bytes = Buffer.byteLength(args.data, "utf8");
     const digest = crypto.createHash("sha256").update(args.data, "utf8").digest("hex").slice(0, 16);
@@ -725,6 +802,21 @@ const TOOLS = [
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
+    name: "chrome_reload_extension",
+    title: "Reload the installed MDB Chrome extension after an update",
+    description: "Maintenance operation: reload the installed MDB background extension only when its running build matches expected_build_id. Does not install code, change grants, switch profiles, activate Chrome or submit a website form. The updated extension refuses reload while native operations or staged uploads are active. Older installed builds may not provide that guard; use a quiet maintenance window. Verify the new build with bridge_status after reconnect.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        expected_build_id: { type: "string", minLength: 1, maxLength: 128 },
+        operation_id: { type: "string", minLength: 8, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$" },
+      },
+      required: ["expected_build_id", "operation_id"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+  },
+  {
     name: "chrome_workspace_status",
     title: "MDB Chrome workspace status",
     description: "Inspect the extension-owned MDB Chrome tab group and reusable background-tab pool. This is local extension state only and does not access authenticated websites, so it does not consume a personal-browser URL grant.",
@@ -852,6 +944,7 @@ const TOOLS = [
       type: "object",
       properties: {
         url: { type: "string", minLength: 1, maxLength: 20000 },
+        operation_id: { type: "string", minLength: 8, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$", description: "Optional stable action ID. Reuse only for the identical request; query chrome_operation_status after an uncertain outcome instead of replaying with a new ID." },
       },
       required: ["url"],
       additionalProperties: false,
@@ -867,6 +960,7 @@ const TOOLS = [
       properties: {
         tab_id: { type: "integer", minimum: 0 },
         url: { type: "string", minLength: 1, maxLength: 20000 },
+        operation_id: { type: "string", minLength: 8, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$", description: "Optional stable ID for this exact navigation request." },
       },
       required: ["tab_id", "url"],
       additionalProperties: false,
@@ -874,15 +968,59 @@ const TOOLS = [
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   },
   {
+    name: "chrome_background_layout_status",
+    title: "Read the bridge-owned background-layout bootstrap receipt",
+    description: "Read only the bounded diagnostic counters written by the bridge's own initial body-layout shim in one approved tab. Does not inspect application internals, trigger observations, reload, activate, or change the page. Null means no own bootstrap receipt is present in this document.",
+    inputSchema: {type:"object",properties:{tab_id:{type:"integer",minimum:0}},required:["tab_id"],additionalProperties:false},
+    annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:true}
+  },
+  {
+    name: "chrome_reload_for_background_layout",
+    title: "Reload one saved MDB page with a measured initial body-layout notification",
+    description: "Explicit compatibility action for a saved, inactive MDB tab whose controls wait for a document.body ResizeObserver notification that is suspended in hidden tabs. Requires a fresh URL/document guard and acknowledgement that reload discards unsaved edits. Reloads the same URL only. For ten seconds, newly created native ResizeObservers observing document.body may receive one supplemental initial content-box notification measured from actual CSS geometry, capped at 256. No tab activation, visibility spoofing, animation-frame forcing, trusted input, app internals or publishing. Native later observations continue unchanged. Temporary startup registration and window.name marker are removed/restored. Reopen/read the actual controls afterward; bootstrap installation is not provider acceptance.",
+    inputSchema: { type: "object", properties: {
+      tab_id: { type: "integer", minimum: 0 },
+      expected_url: { type: "string", minLength: 1, maxLength: 20000 },
+      expected_document_id: { type: "string", minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9_-]+$" },
+      reload_saved_page: { type: "boolean", const: true },
+      operation_id: { type: "string", minLength: 8, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$" }
+    }, required: ["tab_id","expected_url","expected_document_id","reload_saved_page","operation_id"], additionalProperties: false },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true }
+  },
+  {
+    name: "chrome_background_rendering_status",
+    title: "Read bounded background rendering diagnostics",
+    description: "Read the bridge-owned counters from one explicit rendering bootstrap. No callback source, app stores, credentials, reload or input is accessed.",
+    inputSchema: { type: "object", properties: { tab_id: { type: "integer", minimum: 0 } }, required: ["tab_id"], additionalProperties: false },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true }
+  },
+  {
+    name: "chrome_reload_for_background_rendering",
+    title: "Diagnose or initialize rendering-dependent controls in a saved background page",
+    description: "Explicit guarded reload of one saved inactive MDB tab. Observe mode records native rendering-callback counts only. Timer-fallback mode additionally permits at most 256 queued requestAnimationFrame callbacks and 256 initial viewport-root intersection observations, for at most ten seconds. Frame timestamps use performance.now and intersection entries use actual DOM rectangles; these are NOT native rendered frames. Custom roots, visibility tracking, transforms and nonrectangular clipping are not synthesized. Cancellation and native-first delivery are preserved. Never changes page visibility, supplies trusted input, invokes app internals, alters permissions or publishes. APIs restore on expiry, visibility change or page exit. No automatic retry. Inspect real provider controls afterward. Reload discards unsaved work; only acknowledge a saved page.",
+    inputSchema: { type: "object", properties: {
+      tab_id: { type: "integer", minimum: 0 },
+      expected_url: { type: "string", minLength: 1, maxLength: 20000 },
+      expected_document_id: { type: "string", minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9_-]+$" },
+      reload_saved_page: { type: "boolean", const: true },
+      mode: { type: "string", enum: ["observe", "timer-fallback"] },
+      operation_id: { type: "string", minLength: 8, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$" }
+    }, required: ["tab_id", "expected_url", "expected_document_id", "reload_saved_page", "mode", "operation_id"], additionalProperties: false },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true }
+  },
+  {
     name: "chrome_snapshot",
     title: "Read Chrome page in background",
-    description: "Read visible text and a bounded list of interactive elements from an MDB Chrome tab without activating Chrome. Password input values are redacted. Strict approvals, when enabled, restricts readable URLs to active scoped grants.",
+    description: "Read visible text, controls, passive validity, visible image sources/dimensions and bounded file-input metadata from an MDB Chrome tab without activating Chrome or triggering form validation. Hidden file inputs expose ordinary control metadata and associated labels, never selected paths or bytes. Password values are redacted. Strict approvals restrict readable URLs to active scoped grants.",
     inputSchema: {
       type: "object",
       properties: {
         tab_id: { type: "integer", minimum: 0 },
         max_text_chars: { type: "integer", minimum: 1000, maximum: 200000, default: 50000 },
         max_elements: { type: "integer", minimum: 1, maximum: 500, default: 200 },
+        include_layout: { type: "boolean", default: false, description: "Opt in to bounded DOM geometry/style counts for ReactFlow containers/nodes and SVG/canvas/frame presence. No additional text, HTML, frame content or app state is read." },
+        include_nonsemantic: { type: "boolean", default: false, description: "Include bounded, visible div/span/card targets inferred from cursor:pointer or an inline click attribute. Inference does not prove activation. No handler source or framework state is read. Use returned selectors with chrome_click, then verify the page." },
+        text_query: { type: "string", minLength: 1, maxLength: 500, description: "Find exact visible rendered text, ignoring case and collapsing whitespace. Includes nonsemantic labels and returns their observed selectors. No regex or script evaluation. Multiple matches remain explicit; never assume the first is the intended target." },
       },
       required: ["tab_id"],
       additionalProperties: false,
@@ -892,12 +1030,15 @@ const TOOLS = [
   {
     name: "chrome_click",
     title: "Click Chrome element in background",
-    description: "Click an element in an MDB Chrome tab without activating Chrome. Uses an adaptive pointer/mouse event sequence; controls that activate on pointerdown/mousedown are not followed by a redundant synthetic click that could toggle them closed. Events remain synthetic/isTrusted=false, so genuine trusted-user-gesture flows, CAPTCHAs, native dialogs, and file pickers still require foreground/manual interaction.",
+    description: "Click an observed element in an MDB Chrome tab without activating Chrome. Reports event dispatch separately from observed activation and popup changes; these do not prove an account change persisted. Events remain synthetic. Use a fresh snapshot to verify the intended result, and query chrome_operation_status after an uncertain timeout before any retry.",
     inputSchema: {
       type: "object",
       properties: {
         tab_id: { type: "integer", minimum: 0 },
         selector: { type: "string", minLength: 1, maxLength: 10000 },
+        observe_animation_frames: { type: "boolean", default: false, description: "Explicit bounded diagnostic: observe animation-frame registrations during this click for up to 120 ms. Native callbacks and scheduling remain unchanged; no frames are forced, visibility spoofed or additional input sent. The temporary observer is restored before returning. Reports counts only, never callback source." },
+        click_strategy: { type: "string", enum: ["adaptive-pointer", "dom-click"], default: "adaptive-pointer", description: "Adaptive-pointer preserves the existing pointer sequence and conditional combobox keyboard activation. Explicit dom-click invokes HTMLElement.click once, without hover, pointer-down/up, or focus prelude. Neither strategy provides browser user activation. The selected strategy is never automatically retried or switched." },
+        operation_id: { type: "string", minLength: 8, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$", description: "Optional stable ID for this exact click. Use the returned ID to reconcile a timeout before any retry." },
       },
       required: ["tab_id", "selector"],
       additionalProperties: false,
@@ -905,9 +1046,45 @@ const TOOLS = [
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   },
   {
+    name: "chrome_drag",
+    title: "Drag an HTML element in background Chrome",
+    description: "Perform one explicit HTML5 drag from an observed draggable element to an observed target in the same MDB tab, without activating Chrome. The target must accept dragover before a drop is sent. No arbitrary data, files, script or pointer-only fallback is supplied. Events are synthetic; drop dispatch does not prove application persistence. Read the resulting page and reconcile the operation ID before another attempt.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tab_id: { type: "integer", minimum: 0 },
+        source_selector: { type: "string", minLength: 1, maxLength: 10000 },
+        target_selector: { type: "string", minLength: 1, maxLength: 10000 },
+        target_position: { type: "string", enum: ["before", "center", "after"], default: "center", description: "Vertical point within the target: before uses its upper quarter; after uses its lower quarter. This does not itself reorder the DOM." },
+        operation_id: { type: "string", minLength: 8, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$", description: "Stable ID for this exact drag. Reconcile status after an uncertain outcome; do not automatically repeat." },
+      },
+      required: ["tab_id", "source_selector", "target_selector"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  },
+  {
+    name: "chrome_keypress",
+    title: "Send one non-text key in background Chrome",
+    description: "Focus an exact observed HTML control in-page and send one synthetic keydown/keyup without activating Chrome. Supports only d, arrows, Enter, Space and Escape, with explicit modifiers. The page may move DOM focus during keydown; keyup follows its validated same-document active element without refocusing or re-querying. No browser/OS shortcut, implicit click, text insertion, form-submit helper, retry or automatic Escape is performed. Events and defaultPrevented are observations, not evidence of application acceptance. Inspect the resulting page before another key.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tab_id: { type: "integer", minimum: 0 },
+        selector: { type: "string", minLength: 1, maxLength: 10000 },
+        key: { type: "string", enum: ["d", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Enter", "Space", "Escape"] },
+        modifiers: { type: "array", maxItems: 4, uniqueItems: true, items: { type: "string", enum: ["Control", "Meta", "Shift", "Alt"] }, default: [] },
+        operation_id: { type: "string", minLength: 8, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$", description: "Stable ID for this exact key. Reconcile uncertainty before another action; never replay automatically." },
+      },
+      required: ["tab_id", "selector", "key"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  },
+  {
     name: "chrome_fill",
     title: "Fill Chrome field in background",
-    description: "Fill an input, textarea, select, or contenteditable element in an MDB Chrome tab without activating Chrome. Relaxed mode is the default; Strict approvals optionally restricts sites. File inputs remain foreground-only.",
+    description: "Fill an editable field in an MDB Chrome tab and verify the current connected control after framework updates. Optional blur commit, numeric normalization, and browser editing strategies are explicit. DOM retention and observed submission do not prove application acceptance or persistence. File inputs remain foreground-only.",
     inputSchema: {
       type: "object",
       properties: {
@@ -915,8 +1092,73 @@ const TOOLS = [
         selector: { type: "string", minLength: 1, maxLength: 10000 },
         value: { type: "string", maxLength: 500000 },
         submit: { type: "boolean", default: false, description: "If true, request form submission after filling. This can trigger external side effects." },
+        commit: { type: "string", enum: ["change", "blur"], default: "change", description: "Use blur to commit controls that update their application state when focus leaves the field." },
+        normalization: { type: "string", enum: ["exact", "numeric"], default: "exact", description: "Numeric permits equivalent finite numeric display formatting such as 5 to 5.00. Use exact for identifiers and ordinary text." },
+        input_strategy: { type: "string", enum: ["set-value", "insert-text", "text-input"], default: "set-value", description: "Set-value preserves existing behavior. Insert-text uses one browser editing command on text/search/tel/url/password inputs, textareas, or contenteditable. Text-input adds one cancelable legacy textInput event before that command for text/search/tel/url/password inputs and textareas; contenteditable is unsupported for text-input. Use commit blur for native edit commitment. Unsupported controls fail; no automatic fallback or retry. These strategies do not provide browser user activation." },
+        operation_id: { type: "string", minLength: 8, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$", description: "Optional stable ID for this exact fill request. Query its status after an uncertain timeout." },
       },
       required: ["tab_id", "selector", "value"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  },
+  {
+    name: "chrome_paste_content",
+    title: "Paste reviewed rich content through an editor's clipboard handler",
+    description: "Dispatch one standard synthetic paste event with explicit HTML and plain text to an exact observed rich contenteditable root in the expected document. Replace selects the existing body without deleting; append selects its end. The required expected_text guard compares visible innerText with all whitespace runs collapsed to one space and trimmed. Only p, h2, h3, strong, em, br, ul, ol, li, blockquote, a and img content tags, quoted allowed attributes and public HTTPS URLs are accepted. No script, style, framework state, innerHTML write, native clipboard access, browser default insertion, Save, fallback or replay. The page's public paste handler must accept it. URL/profile grants and durable operation IDs apply. Read the saved application state afterward; dispatch and DOM changes do not prove acceptance or persistence. The text guard does not detect formatting-only changes.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tab_id: { type: "integer", minimum: 0 },
+        selector: { type: "string", minLength: 1, maxLength: 10000 },
+        expected_document_id: { type: "string", minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9_-]+$", description: "Exact documentId from a fresh chrome_snapshot; never target a replacement document." },
+        html: { type: "string", minLength: 1, maxLength: 128000, description: "Reviewed HTML fragment, with quoted href/src/alt/title attributes only on supported links/images. Rejected before parsing or paste if outside the content allowlist." },
+        plain_text: { type: "string", maxLength: 64000, description: "Explicit text/plain companion for the same reviewed content." },
+        expected_text: { type: "string", maxLength: 64000, description: "Fresh visible editor text from snapshot editableText. Whitespace runs are collapsed for comparison; supply an empty string only for an observed empty editor." },
+        mode: { type: "string", enum: ["replace", "append"] },
+        operation_id: { type: "string", minLength: 8, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$", description: "Stable ID for this exact paste. Reconcile uncertainty before another action." },
+      },
+      required: ["tab_id", "selector", "expected_document_id", "html", "plain_text", "expected_text", "mode", "operation_id"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  },
+  {
+    name: "chrome_set_video_input",
+    title: "Select one reviewed MP4 in a Chrome video file input",
+    description: "Transfer one explicit reviewed local MP4 of at most 128 MiB to an exact observed file input in the expected Chrome document, using bounded 256 KiB chunks. The absolute regular non-symlink file must match its supplied SHA-256. Preserves URL grants and profile checks. Assigns once and emits one synthetic input/change pair without a picker, focus, click or submission. Selection may start the website's own upload. Read the resulting page and reconcile operation_id before further action; selection does not prove saved application acceptance.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tab_id: { type: "integer", minimum: 0 },
+        selector: { type: "string", minLength: 1, maxLength: 10000 },
+        expected_document_id: { type: "string", minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9_-]+$", description: "Exact documentId from a fresh chrome_snapshot. A replacement document is never targeted." },
+        local_path: { type: "string", minLength: 1, maxLength: 4096, description: "Absolute normalized path to one reviewed regular non-symlink MP4. No URLs, directories or discovery." },
+        mime_type: { type: "string", enum: ["video/mp4"] },
+        expected_sha256: { type: "string", pattern: "^[a-f0-9]{64}$", description: "SHA-256 of the reviewed exact MP4 bytes." },
+        operation_id: { type: "string", minLength: 8, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$", description: "Stable ID for this exact video selection. Never automatically replay an uncertain upload." },
+      },
+      required: ["tab_id", "selector", "expected_document_id", "local_path", "mime_type", "expected_sha256", "operation_id"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  },
+  {
+    name: "chrome_set_file_input",
+    title: "Select one reviewed image or CSV in a Chrome file input",
+    description: "Assign one explicit local PNG, JPEG, WebP image or UTF-8 CSV of at most 1 MiB to an exact observed file input in the expected Chrome document. CSV records must have consistent columns and valid comma-separated quoting; CSV selection requires an empty input. The absolute regular non-symlink file must match the supplied SHA-256, MIME and extension. Sends one synthetic input/change pair without opening a picker, focusing, clicking or submitting. Existing URL grants and profile checks apply. Selection may start the website's own upload; read the resulting page and reconcile the operation ID before further action. Does not prove saved application acceptance.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tab_id: { type: "integer", minimum: 0 },
+        selector: { type: "string", minLength: 1, maxLength: 10000 },
+        expected_document_id: { type: "string", minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9_-]+$", description: "Exact documentId from a fresh chrome_snapshot. A replacement document is never targeted." },
+        local_path: { type: "string", minLength: 1, maxLength: 4096, description: "Absolute normalized path to one reviewed regular non-symlink image or CSV. No URLs, directories or discovery." },
+        mime_type: { type: "string", enum: ["image/png", "image/jpeg", "image/webp", "text/csv"] },
+        expected_sha256: { type: "string", pattern: "^[a-f0-9]{64}$", description: "SHA-256 of the reviewed exact image or CSV bytes." },
+        operation_id: { type: "string", minLength: 8, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$", description: "Stable ID for this exact file selection. Never automatically replay an uncertain upload." },
+      },
+      required: ["tab_id", "selector", "expected_document_id", "local_path", "mime_type", "expected_sha256", "operation_id"],
       additionalProperties: false,
     },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
@@ -935,6 +1177,20 @@ const TOOLS = [
       additionalProperties: false,
     },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+  },
+  {
+    name: "chrome_operation_status",
+    title: "Reconcile Chrome action status",
+    description: "Read bounded lifecycle metadata for a previous Chrome action by operation ID, including late completion after a timeout. Does not repeat the action or expose page/form contents. Completed means browser execution completed, not that a business change persisted. Unknown or expired status is never permission to replay a write.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        operation_id: { type: "string", minLength: 8, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$" },
+      },
+      required: ["operation_id"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
     name: "shell_exec",
@@ -1600,6 +1856,59 @@ const BACKGROUND_CHROME_MAX_POOL_SIZE = 32;
 const CHATGPT_CHROME_EXTENSION_ID = "hehggadaopoacecdllhhajmbjkdcmajg";
 const CHATGPT_NATIVE_HOST_NAME = "com.openai.codexextension";
 
+// Read installation metadata only; never launch an OpenAI native host here.
+async function chatgptChromeExtensionInstallationStatus() {
+  const chromeRoot = path.join(HOME, "Library", "Application Support", "Google", "Chrome");
+  const installations = [];
+  const errors = [];
+  let profiles;
+  try { profiles = await fsp.readdir(chromeRoot, {withFileTypes:true}); }
+  catch (error) {
+    return {extensionId: CHATGPT_CHROME_EXTENSION_ID, installed: error.code === "ENOENT" ? false : null,
+      enabled: null, installations, ...(error.code === "ENOENT" ? {} : {error: {code:error.code || "READ_FAILED"}})};
+  }
+  for (const profile of profiles.filter(x=>x.isDirectory() && /^(?:Default|Profile \d+)$/.test(x.name)).slice(0,32)) {
+    const root = path.join(chromeRoot, profile.name, "Extensions", CHATGPT_CHROME_EXTENSION_ID);
+    let versions;
+    try { versions = await fsp.readdir(root, {withFileTypes:true}); }
+    catch (error) { if(error.code !== "ENOENT")errors.push({profile:profile.name,code:error.code || "READ_FAILED"});continue; }
+    for (const version of versions.filter(x=>x.isDirectory()).slice(0,12)) {
+      const manifestPath=path.join(root,version.name,"manifest.json");
+      try {
+        const info=await fsp.stat(manifestPath);
+        if(!info.isFile() || info.size>262144)throw new Error("Invalid manifest size");
+        const manifest=JSON.parse(await fsp.readFile(manifestPath,"utf8"));
+        if(typeof manifest.version!=="string")throw new Error("Missing manifest version");
+        installations.push({profile:profile.name,version:manifest.version,manifestPath});
+      } catch(error) {errors.push({profile:profile.name,version:version.name,code:error.code || "INVALID_MANIFEST"});}
+    }
+  }
+  return {extensionId:CHATGPT_CHROME_EXTENSION_ID, installed:installations.length>0?true:errors.length?null:false,
+    enabled:null, installations, ...(errors.length?{errors:errors.slice(0,12)}:{})};
+}
+
+async function chatgptNativeHostInstallationStatus() {
+  const candidates = [
+    path.join(HOME,"Library","Application Support","Google","Chrome","NativeMessagingHosts",CHATGPT_NATIVE_HOST_NAME+".json"),
+    path.join("/Library","Google","Chrome","NativeMessagingHosts",CHATGPT_NATIVE_HOST_NAME+".json"),
+  ];
+  const registrations=[];const errors=[];
+  for(const manifestPath of candidates) {
+    try {
+      const info=await fsp.stat(manifestPath);
+      if(!info.isFile() || info.size>262144)throw new Error("Invalid manifest size");
+      const manifest=JSON.parse(await fsp.readFile(manifestPath,"utf8"));
+      if(manifest.name!==CHATGPT_NATIVE_HOST_NAME || manifest.type!=="stdio" || typeof manifest.path!=="string" || !path.isAbsolute(manifest.path))throw new Error("Invalid native host manifest");
+      let executablePresent=false;
+      try {await fsp.access(manifest.path,fs.constants.X_OK);executablePresent=true;}catch{}
+      const extensionAllowed=Array.isArray(manifest.allowed_origins) && manifest.allowed_origins.includes("chrome-extension://"+CHATGPT_CHROME_EXTENSION_ID+"/");
+      registrations.push({manifestPath,name:manifest.name,path:manifest.path,type:manifest.type,extensionAllowed,executablePresent});
+    } catch(error) {if(error.code!=="ENOENT")errors.push({manifestPath,code:error.code || "INVALID_MANIFEST"});}
+  }
+  return {name:CHATGPT_NATIVE_HOST_NAME,registered:registrations.length>0?true:errors.length?null:false,
+    registrations,...(errors.length?{errors}:{})};
+}
+
 function backgroundChromeApprovalError(reason) {
   const error = new Error(`Background Chrome is not approved for this website: ${reason}. Run scripts/approve-personal-browser.sh --provider chrome-background with the required URL patterns. Approvals are shared across all ChatGPT sessions on this bridge until their individual expiry times.`);
   error.code = "PERSONAL_MODE_NOT_APPROVED";
@@ -1806,6 +2115,21 @@ async function ensureBackgroundChromeGrant() {
   // Profile binding is always enforced, regardless of approval strictness.
   const connection = await backgroundChromeStatus({ dataDir: APP_SUPPORT_DIR, timeoutMs: 1_000 });
   if (!connection?.extensionReady) {
+    if (!connection?.profileError && connection?.error?.code === "CHROME_HOST_TIMEOUT") {
+      // host.status is read-only and precedes backgroundChromeCall. Its request
+      // UUID is not an action ID, and a caller-supplied ID may name an earlier
+      // operation whose outcome this failed readiness check cannot establish.
+      const error = new Error("Background Chrome readiness check timed out. This call did not send a browser action; no new action operation was created.");
+      error.code = "CHROME_PREFLIGHT_TIMEOUT";
+      error.details = safeChromeDiagnostics({
+        component: "chrome-readiness",
+        stage: "readiness-check",
+        dispatchState: "not_sent",
+        actionDispatched: false,
+        elapsedMs: connection.error.details?.elapsedMs,
+      });
+      throw error;
+    }
     const error = new Error(connection?.profileError?.message || connection?.error?.message || "The background Chrome extension is not connected. Run scripts/install-background-chrome.sh and load chrome-extension/ once in Chrome.");
     error.code = connection?.profileError?.code || connection?.error?.code || "CHROME_EXTENSION_OFFLINE";
     throw error;
@@ -1831,13 +2155,14 @@ async function ensureBackgroundChromeGrant() {
   return { ...pool, accessMode: "strict", strictApprovals: true };
 }
 
-async function callBackgroundChrome(toolName, method, args, { timeoutMs } = {}) {
+async function callBackgroundChrome(toolName, method, args, { timeoutMs, operationId } = {}) {
   let pool;
   try {
     pool = await ensureBackgroundChromeGrant();
     const result = await backgroundChromeCall(method, args, pool.allowedUrlPatterns, {
       dataDir: APP_SUPPORT_DIR,
       ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      ...(operationId === undefined ? {} : { operationId }),
     });
     const nonces = pool.grants.map((grant) => grant.nonce);
     await audit(toolName, args, {
@@ -2177,7 +2502,7 @@ function chatgptRunStatus(run) {
   };
 }
 
-async function callBackgroundChromeLocal(toolName, method, args = {}) {
+async function callBackgroundChromeLocal(toolName, method, args = {}, { operationId } = {}) {
   try {
     const connection = await backgroundChromeStatus({ dataDir: APP_SUPPORT_DIR, timeoutMs: 1_000 });
     if (!connection?.extensionReady) {
@@ -2185,7 +2510,7 @@ async function callBackgroundChromeLocal(toolName, method, args = {}) {
       error.code = connection?.profileError?.code || connection?.error?.code || "CHROME_EXTENSION_OFFLINE";
       throw error;
     }
-    const result = await backgroundChromeCall(method, args, [], { dataDir: APP_SUPPORT_DIR });
+    const result = await backgroundChromeCall(method, args, [], { dataDir: APP_SUPPORT_DIR, ...(operationId ? { operationId } : {}) });
     await audit(toolName, args, {
       ok: true,
       backgroundChrome: true,
@@ -3357,6 +3682,7 @@ async function dispatchTool(name, args) {
       const federationStatus = federation.status();
       const status = {
         bridgeVersion: BRIDGE_VERSION,
+        bridgeBuildId: BRIDGE_BUILD_ID,
         pid: process.pid,
         hostname: os.hostname(),
         username: os.userInfo().username,
@@ -3416,6 +3742,24 @@ async function dispatchTool(name, args) {
       };
       await audit(name, args, { ok: true });
       return status;
+    }
+
+    case "chrome_reload_extension": {
+      const expectedBuildId = requireString(args, "expected_build_id");
+      if (expectedBuildId.length > 128) throw new Error("'expected_build_id' must be at most 128 characters");
+      const operationId = chromeOperationId(args, { required: true });
+      if (chromeVideoUploadsInFlight.size > 0) {
+        const error = new Error("Finish or reconcile active video transfers before reloading the extension.");
+        error.code = "CHROME_EXTENSION_BUSY";
+        throw error;
+      }
+      const connection = await backgroundChromeStatus({ dataDir: APP_SUPPORT_DIR, timeoutMs: 1_000 });
+      if (!connection.extensionReady || connection.extension?.buildId !== expectedBuildId) {
+        const error = new Error("The connected extension build does not match the reviewed maintenance target.");
+        error.code = "CHROME_EXTENSION_BUILD_MISMATCH";
+        throw error;
+      }
+      return await callBackgroundChromeLocal(name, "extension.reload", {}, { operationId });
     }
 
     case "chrome_workspace_status": {
@@ -3567,28 +3911,103 @@ async function dispatchTool(name, args) {
     case "chrome_open": {
       const url = requireString(args, "url");
       if (url.length > 20_000) throw new Error("'url' must be at most 20000 characters");
-      return await callBackgroundChrome(name, "workspace.open", { url });
+      return await callBackgroundChrome(name, "workspace.open", { url }, { operationId: chromeOperationId(args) });
     }
 
     case "chrome_navigate": {
       const tabId = requireInteger(args, "tab_id", 0, 2_147_483_647);
       const url = requireString(args, "url");
       if (url.length > 20_000) throw new Error("'url' must be at most 20000 characters");
-      return await callBackgroundChrome(name, "tabs.navigate", { tabId, url });
+      return await callBackgroundChrome(name, "tabs.navigate", { tabId, url }, { operationId: chromeOperationId(args) });
+    }
+
+    case "chrome_background_layout_status": {
+      const tabId = requireInteger(args, "tab_id", 0, 2_147_483_647);
+      return await callBackgroundChrome(name, "tabs.backgroundLayoutStatus", {tabId});
+    }
+
+    case "chrome_reload_for_background_layout": {
+      const tabId = requireInteger(args, "tab_id", 0, 2_147_483_647);
+      const expectedUrl = requireString(args, "expected_url");
+      const expectedDocumentId = requireString(args, "expected_document_id");
+      if (expectedUrl.length > 20000) throw new Error("expected_url must be at most 20000 characters");
+      const operationId = chromeOperationId(args);
+      if (!operationId) throw new Error("A stable operation_id is required for this reload.");
+      if (args.reload_saved_page !== true || !/^[A-Za-z0-9_-]{1,128}$/.test(expectedDocumentId)) throw new Error("Explicit saved-page reload acknowledgement and a fresh document ID are required.");
+      return await callBackgroundChrome("chrome_reload_for_background_layout", "tabs.reloadForBackgroundLayout", {
+        tabId, expectedUrl, expectedDocumentId, reloadSavedPage: true,
+      }, { operationId });
+    }
+
+    case "chrome_background_rendering_status": {
+      const tabId = requireInteger(args, "tab_id", 0, 2_147_483_647);
+      return await callBackgroundChrome(name, "tabs.backgroundLayoutStatus", { tabId, bootstrapKind: "rendering" });
+    }
+    case "chrome_reload_for_background_rendering": {
+      const tabId = requireInteger(args, "tab_id", 0, 2_147_483_647);
+      const expectedUrl = requireString(args, "expected_url");
+      const expectedDocumentId = requireString(args, "expected_document_id");
+      const mode = requireString(args, "mode"), operationId = chromeOperationId(args);
+      if (expectedUrl.length > 20000 || !/^[A-Za-z0-9_-]{1,128}$/.test(expectedDocumentId)
+          || args.reload_saved_page !== true || !operationId || !["observe", "timer-fallback"].includes(mode))
+        throw new Error("Exact saved-page guards, explicit rendering mode and operation ID are required.");
+      return await callBackgroundChrome(name, "tabs.reloadForBackgroundLayout", {
+        tabId, expectedUrl, expectedDocumentId, reloadSavedPage: true, bootstrapKind: "rendering", renderingMode: mode,
+      }, { operationId });
     }
 
     case "chrome_snapshot": {
       const tabId = requireInteger(args, "tab_id", 0, 2_147_483_647);
       const maxTextChars = optionalInteger(args, "max_text_chars", 50_000, 1_000, 200_000);
       const maxElements = optionalInteger(args, "max_elements", 200, 1, 500);
-      return await callBackgroundChrome(name, "tabs.snapshot", { tabId, maxTextChars, maxElements });
+      const includeLayout = optionalBoolean(args, "include_layout", false);
+      const includeNonsemantic = optionalBoolean(args, "include_nonsemantic", false);
+      const textQuery = args.text_query === undefined ? undefined : requireString(args, "text_query");
+      if (textQuery !== undefined && (!textQuery.trim() || textQuery.length > 500))
+        throw new Error("'text_query' must contain 1 to 500 characters, not only whitespace");
+      return await callBackgroundChrome(name, "tabs.snapshot", { tabId, maxTextChars, maxElements,
+        ...(includeLayout ? { includeLayout: true } : {}),
+        ...(includeNonsemantic ? { includeNonsemantic: true } : {}),
+        ...(textQuery !== undefined ? { textQuery } : {}),
+      });
     }
 
     case "chrome_click": {
       const tabId = requireInteger(args, "tab_id", 0, 2_147_483_647);
       const selector = requireString(args, "selector");
+      const clickStrategy = args.click_strategy === undefined ? "adaptive-pointer" : requireString(args, "click_strategy");
+      if (!["adaptive-pointer", "dom-click"].includes(clickStrategy)) throw new Error("'click_strategy' must be adaptive-pointer or dom-click");
       if (selector.length > 10_000) throw new Error("'selector' must be at most 10000 characters");
-      return await callBackgroundChrome(name, "tabs.click", { tabId, selector });
+      // Preserve retained operation identities for omitted and explicit defaults.
+      const clickArgs = { tabId, selector };
+      if (optionalBoolean(args, "observe_animation_frames", false)) clickArgs.observeAnimationFrames = true;
+      if (clickStrategy === "dom-click") clickArgs.clickStrategy = clickStrategy;
+      return await callBackgroundChrome(name, "tabs.click", clickArgs, { operationId: chromeOperationId(args) });
+    }
+
+    case "chrome_drag": {
+      const tabId = requireInteger(args, "tab_id", 0, 2_147_483_647);
+      const sourceSelector = requireString(args, "source_selector");
+      const targetSelector = requireString(args, "target_selector");
+      if (sourceSelector.length > 10_000 || targetSelector.length > 10_000) throw new Error("Drag selectors must be at most 10000 characters");
+      const targetPosition = optionalString(args, "target_position", "center");
+      if (!["before", "center", "after"].includes(targetPosition)) throw new Error("'target_position' must be before, center or after");
+      return await callBackgroundChrome(name, "tabs.drag", { tabId, sourceSelector, targetSelector, targetPosition }, { operationId: chromeOperationId(args) });
+    }
+
+    case "chrome_keypress": {
+      const tabId = requireInteger(args, "tab_id", 0, 2_147_483_647);
+      const selector = requireString(args, "selector");
+      const key = requireString(args, "key");
+      if (selector.length > 10_000) throw new Error("'selector' must be at most 10000 characters");
+      if (!["d", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Enter", "Space", "Escape"].includes(key)) throw new Error("'key' must be a supported non-text key");
+      const modifiers = args.modifiers === undefined ? [] : args.modifiers;
+      const modifierOrder = ["Control", "Meta", "Shift", "Alt"];
+      if (!Array.isArray(modifiers) || modifiers.length > 4 || new Set(modifiers).size !== modifiers.length
+          || modifiers.some(value => !modifierOrder.includes(value))) throw new Error("'modifiers' must contain distinct Control, Meta, Shift or Alt names");
+      return await callBackgroundChrome(name, "tabs.keypress", {
+        tabId, selector, key, modifiers: modifierOrder.filter(value => modifiers.includes(value)),
+      }, { operationId: chromeOperationId(args) });
     }
 
     case "chrome_fill": {
@@ -3596,9 +4015,93 @@ async function dispatchTool(name, args) {
       const selector = requireString(args, "selector");
       const value = requireString(args, "value", { allowEmpty: true });
       const submit = optionalBoolean(args, "submit", false);
+      const commit = optionalString(args, "commit", "change");
+      const normalization = optionalString(args, "normalization", "exact");
+      const inputStrategy = args.input_strategy === undefined ? "set-value" : requireString(args, "input_strategy");
+      if (!["change", "blur"].includes(commit)) throw new Error("'commit' must be change or blur");
+      if (!["exact", "numeric"].includes(normalization)) throw new Error("'normalization' must be exact or numeric");
+      if (!["set-value", "insert-text", "text-input"].includes(inputStrategy)) throw new Error("'input_strategy' must be set-value, insert-text, or text-input");
       if (selector.length > 10_000) throw new Error("'selector' must be at most 10000 characters");
       if (value.length > 500_000) throw new Error("'value' must be at most 500000 characters");
-      return await callBackgroundChrome(name, "tabs.fill", { tabId, selector, value, submit });
+      // Keep the default wire payload identical to earlier releases so retained
+      // operation IDs still deduplicate. The worker also defaults to set-value.
+      const fillArgs = { tabId, selector, value, submit, commit, normalization };
+      if (inputStrategy !== "set-value") fillArgs.inputStrategy = inputStrategy;
+      return await callBackgroundChrome(name, "tabs.fill", fillArgs, { operationId: chromeOperationId(args) });
+    }
+
+    case "chrome_paste_content": {
+      const tabId = requireInteger(args, "tab_id", 0, 2_147_483_647);
+      const selector = requireString(args, "selector");
+      const expectedDocumentId = requireString(args, "expected_document_id");
+      const html = requireString(args, "html");
+      const plainText = requireString(args, "plain_text", { allowEmpty: true });
+      const expectedText = requireString(args, "expected_text", { allowEmpty: true });
+      const mode = requireString(args, "mode");
+      if (selector.length > 10_000) throw new Error("'selector' must be at most 10000 characters");
+      if (!/^[A-Za-z0-9_-]{1,128}$/.test(expectedDocumentId)) throw new Error("'expected_document_id' must identify the observed document");
+      if (html.length > 128_000 || plainText.length > 64_000 || expectedText.length > 64_000) throw new Error("Clipboard content exceeds the documented size limit");
+      if (!["replace", "append"].includes(mode)) throw new Error("'mode' must be replace or append");
+      const operationId = chromeOperationId(args, { required: true });
+      return await callBackgroundChrome(name, "tabs.pasteContent", {
+        tabId, selector, expectedDocumentId, content: { html, plainText, expectedText, mode },
+      }, { operationId });
+    }
+
+    case "chrome_set_video_input": {
+      const tabId = requireInteger(args, "tab_id", 0, 2_147_483_647);
+      const selector = requireString(args, "selector");
+      const expectedDocumentId = requireString(args, "expected_document_id");
+      if (selector.length > 10_000) throw new Error("'selector' must be at most 10000 characters");
+      if (!/^[A-Za-z0-9_-]{1,128}$/.test(expectedDocumentId)) throw new Error("'expected_document_id' must identify the observed document");
+      const operationId = chromeOperationId(args, { required: true });
+      if (chromeVideoUploadsInFlight.has(operationId) || chromeVideoUploadsInFlight.size >= 2) {
+        const error = new Error("A video upload is already active with this ID or both bounded upload slots are in use.");
+        error.code = "CHROME_VIDEO_TRANSFER_BUSY";
+        throw error;
+      }
+      chromeVideoUploadsInFlight.add(operationId);
+      let file;
+      try {
+        file = await prepareChromeVideoFile({
+          localPath: requireString(args, "local_path"),
+          expectedSha256: requireString(args, "expected_sha256"),
+          mimeType: requireString(args, "mime_type"),
+        });
+        return await transferChromeVideoFile({
+          file, tabId, selector, expectedDocumentId, operationId,
+          call: (method, input, options) => callBackgroundChrome(name, method, input, options),
+        });
+      } finally {
+        if (file) file.bytes = null;
+        chromeVideoUploadsInFlight.delete(operationId);
+      }
+    }
+
+    case "chrome_set_file_input": {
+      const tabId = requireInteger(args, "tab_id", 0, 2_147_483_647);
+      const selector = requireString(args, "selector");
+      const expectedDocumentId = requireString(args, "expected_document_id");
+      if (selector.length > 10_000) throw new Error("'selector' must be at most 10000 characters");
+      if (!/^[A-Za-z0-9_-]{1,128}$/.test(expectedDocumentId)) throw new Error("'expected_document_id' must identify the observed document");
+      const operationId = chromeOperationId(args, { required: true });
+      const mimeType = requireString(args, "mime_type");
+      const prepareFile = mimeType === "text/csv" ? prepareChromeCsvFile : prepareChromeImageFile;
+      const file = await prepareFile({
+        localPath: requireString(args, "local_path"),
+        expectedSha256: requireString(args, "expected_sha256"),
+        mimeType,
+      });
+      return await callBackgroundChrome(name, "tabs.setFileInput", {
+        tabId, selector, expectedDocumentId, file,
+      }, { operationId });
+    }
+
+    case "chrome_operation_status": {
+      const operationId = chromeOperationId(args, { required: true });
+      const result = await backgroundChromeOperationStatus(operationId, { dataDir: APP_SUPPORT_DIR });
+      await audit(name, args, { ok: true, lifecycleMetadataOnly: true });
+      return result;
     }
 
     case "chrome_close": {
@@ -4489,8 +4992,27 @@ async function handleMessage(message) {
       // always the literal "Error", since these are plain Error objects. Federated tool
       // errors already carry a code, so without this the bridge's own tools and its
       // proxied tools returned differently shaped error envelopes.
+      const rawDetails = (
+        error?.details && typeof error.details === "object" && !Array.isArray(error.details)
+      ) ? error.details : {};
+      const nestedDetails = (
+        rawDetails?.details && typeof rawDetails.details === "object" && !Array.isArray(rawDetails.details)
+      ) ? rawDetails.details : rawDetails;
+      const safeHandoffDetails = name === "chatgpt_conversation_start"
+        ? Object.fromEntries(
+            ["conversation_id", "page_url", "assistant_message_id", "complete"]
+              .filter((key) => nestedDetails?.[key] !== undefined)
+              .map((key) => [key, nestedDetails[key]]),
+          )
+        : {};
       sendResult(id, toolTextResult(
-        { error: String(error?.message || error), ...(error?.code ? { code: error.code } : {}) },
+        {
+          error: String(error?.message || error),
+          ...(error?.code ? { code: error.code } : {}),
+          ...safeHandoffDetails,
+          ...(name.startsWith("chrome_") && safeChromeErrorDetails(error?.details)
+            ? { details: safeChromeErrorDetails(error.details) } : {}),
+        },
         { isError: true, modern },
       ));
     }

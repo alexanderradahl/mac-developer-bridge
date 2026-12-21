@@ -1,7 +1,71 @@
 # Changelog
 
+## 0.3.10 — 2026-10-08
+
+- Add `chrome_paste_content` for one reviewed HTML/plain-text clipboard event through an exact rich editor’s public paste handler, with pinned document, original-target, visible-text, selection and deadline guards.
+- Strictly reconstruct a small content-only HTML fragment and public HTTPS attributes without parsing raw markup, private editor state, native clipboard access or insertion fallback. Existing fill behavior and extension permissions remain unchanged.
+- Preserve paste-dispatch evidence through extension/native error filtering and redact all payload and existing-text guard fields in every audit mode.
+- Add bounded passive editor text and DOM-order structure to snapshots, plus real ProseMirror save/reload tests in active and unfocused isolated browser pages and MCP deduplication/refusal tests.
+
+## 0.3.9 — 2026-10-08
+
+- Add `chrome_set_file_input` for one explicit regular non-symlink PNG, JPEG or WebP image up to 1 MiB, with reviewed SHA-256/MIME/signature checks and exact document/input targeting.
+- Send one ordinary FileList assignment and input/change pair; preserve deadlines, URL grants, profile binding and durable no-replay status without opening a picker, selecting Chrome or submitting.
+- Expose bounded passive image dimensions/sources and native file-input labels in snapshots while redacting selected paths and data-image bytes.
+- Add isolated file validation and real-browser upload/persistence tests plus a public local MCP caller for stale tool catalogues. No extension permissions or runtime dependencies added.
+
+## 0.3.8 — 2026-10-08
+
+- Add bounded background `chrome_keypress` with exact initial focus, ordinary current-focus key release, explicit modifiers and partial-dispatch receipts.
+- Expose passive focused-element discovery and preserve old drag diagnostics through the renderer/public error projections.
+- Verify the published accessible drag backend against native keyboard behavior, cancellation, canDrag denial and persisted single reorders in isolated fixtures. Installed/provider acceptance remains a separate check; no new extension permissions or runtime dependencies.
+
+## 0.3.6 — 2026-10-08
+
+- Add a bounded `chrome_drag` action for explicit HTML5 draggable controls and passive draggable discovery in snapshots.
+- Preserve original element identities, target acceptance, per-stage deadline checks and durable action IDs; expose dispatched-drop uncertainty without retries.
+- Add native/isolated-browser persistence cases and public MCP transport regressions without new extension permissions or runtime dependencies.
+
 - Fixed MDB workspace lease reuse races: long ChatGPT turns keep retrying transient heartbeat failures, stale non-idle leases are retained until a hard bound, and release/reclaim waits for the extension idle navigation to actually commit before making a tab reusable.
 ## Unreleased
+
+### Gemini connector callbacks
+
+- Accept Gemini's custom MCP connector OAuth callback,
+  `https://oauth-redirect.googleusercontent.com/r/<token>`, without extra configuration.
+  Gemini mints a token per connector, so it is validated by shape like ChatGPT's:
+  parsed, then compared against the canonical form, never by prefix.
+
+### Inactive-tab form commits (bridge 0.3.4 / extension 0.2.15)
+
+- Reproduce a real installed-extension gap: in an inactive Chrome document, native focus and blur can change the active element without emitting the focus events used by framework form handlers.
+- Observe native focus events and supply only missing events for a verified target transition in an unfocused document. Recheck focus, target identity, editability and deadline between callbacks; keep events untrusted and preserve the background-only focus policy.
+- Apply the same guarded target-focus behavior at existing adaptive click focus sites. Explicit direct DOM clicks retain their single-click, no-prelude contract.
+- Report whether focus or blur event fallback was used, and keep application acceptance separate from DOM retention.
+
+
+### Explicit browser action compatibility (bridge 0.3.3 / extension 0.2.14)
+
+- Added `chrome_click.click_strategy: "dom-click"` for a single programmatic activation without pointer, hover, mousedown or focus side effects. The default adaptive pointer sequence and its wire payload remain unchanged.
+- Added explicit `chrome_fill.input_strategy: "text-input"` for text inputs and textarea controls that require legacy `textInput` handling. The sequence supplies React's `onBeforeInput` notification, then performs one native edit; cancellation, handler mutation, selection, focus, replacement, editability and deadline guards prevent a second or stale edit.
+- Kept both compatibility choices inside the existing operation journal, target/access checks and diagnostic redaction. Neither adds permissions, hardware-trusted input, owner presence or automatic fallback.
+- The underlying provider acceptance is recorded separately from generic browser regression results.
+
+### Browser input compatibility (bridge 0.3.2 / extension 0.2.13)
+
+- Corrected the final pointer click to preserve mouse pointer identity, target coordinates, window view and detail 1; mouseup now carries the matching click count. A real Chromium comparison reproduced the earlier keyboard-style click after a pointer sequence.
+- Added explicit `chrome_fill.input_strategy: "insert-text"` for supported text controls, preserving full-selection, cancellation, editability, replacement and deadline checks. The browser edit runs once, with no value-setter fallback or duplicate input event.
+- Kept `set-value` as the default and preserved its existing operation fingerprint, including when callers name that default explicitly.
+- Retained all existing access, audit, profile and publication boundaries. Browser editing does not grant user activation or complete account-owner challenges.
+
+### Browser action reliability (bridge 0.3.1 / extension 0.2.12)
+
+- Fixed ordinary clicks suppressed by unrelated popup changes and made snapshots read validation state without firing validation events.
+- Verify current framework-managed fields after replacement; add explicit blur commits, opt-in numeric normalization, exact contenteditable whitespace checks and editability rechecks. Report actual submission events rather than requested submission as success.
+- Observe correlated popup lifecycle without inheriting site access, and retain frame/document identity and safe action diagnostics through MCP.
+- Add stable action IDs, bounded deadlines, durable mutation dispatch metadata, late-outcome reconciliation and `chrome_operation_status`. Duplicate writes are not replayed. Passive reads have a separate budget and do not consume mutation history.
+- Capture loaded build identities and native connection generations. Preserve action failure stages separately from transport stages, and redact fill values from every audit mode.
+- Added real Chromium/React regression fixtures and Mac native-host/MCP protocol coverage. No new extension permissions or foreground browser-control backend were added.
 
 ### Run outcomes, activity, and listing (0.3.0)
 

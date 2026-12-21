@@ -1,19 +1,29 @@
 {
   "name": "mac-developer-bridge",
-  "version": "0.3.0",
+  "version": "0.3.10",
   "type": "module",
   "description": "Give ChatGPT a real terminal on your Mac. Zero-dependency local MCP bridge for shell, files, PTY sessions, jobs, and Codex history.",
   "scripts": {
     "start": "node bridge.mjs",
     "start:http": "node mcp-http.mjs",
-    "check": "node --check bridge.mjs && node --check mcp-http.mjs && node --check lib/chatgpt-responses-adapter.mjs && node --check lib/chrome-extension-client.mjs && node --check scripts/chrome-native-host.mjs && node --check chrome-extension/service-worker.js",
-    "test": "node tests/smoke.mjs && node tests/integration.mjs && node tests/adversarial.mjs && node tests/chatgpt-responses.mjs && node tests/http.mjs && node tests/oauth.mjs && node tests/pty.mjs && node tests/federation.mjs && node tests/chatgpt-conversation.mjs && node tests/chatgpt-runtime.mjs && node tests/chatgpt-conversation-runs.mjs && node tests/chrome-workspace-capacity.mjs && node tests/chrome-fill-background.mjs && node tests/chrome-background.mjs && bash tests/installer-mock.sh"
+    "check": "node --check bridge.mjs && node --check mcp-http.mjs && node --check lib/chatgpt-responses-adapter.mjs && node --check lib/chrome-extension-client.mjs && node --check lib/chrome-operation-registry.mjs && node --check scripts/chrome-native-host.mjs && node --check chrome-extension/service-worker.js && node --check lib/chrome-image-file.mjs && node --check scripts/mcp-call.mjs && node --check lib/chrome-video-file.mjs && node --check lib/chrome-video-upload.mjs && node --check scripts/mcp-call-stdio.mjs && node --check lib/chrome-csv-file.mjs && node --check chrome-extension/background-layout-start.js && node --check chrome-extension/background-render-start.js",
+    "test": "node tests/smoke.mjs && node tests/integration.mjs && node tests/adversarial.mjs && node tests/chatgpt-responses.mjs && node tests/http.mjs && node tests/oauth.mjs && node tests/pty.mjs && node tests/federation.mjs && node tests/chatgpt-conversation.mjs && node tests/chatgpt-runtime.mjs && node tests/chatgpt-conversation-runs.mjs && node tests/chrome-workspace-capacity.mjs && node tests/chrome-fill-background.mjs && node tests/chrome-action-correctness.mjs && node tests/chrome-transport-reliability.mjs && node tests/chatgpt-handoff-diagnostics.mjs && node tests/chrome-background.mjs && node tests/chatgpt-installation-status.mjs && bash tests/installer-mock.sh && node tests/chrome-image-file-input.mjs && node tests/chrome-paste-content.mjs && node tests/chrome-video-file-prepare.mjs && node tests/chrome-video-upload.mjs && node tests/chrome-video-file-input.mjs && node tests/chrome-open-shadow.mjs && node tests/chrome-snapshot-media-diagnostics.mjs && node tests/chrome-csv-file-input.mjs && node tests/chrome-body-layout-bootstrap.mjs && node tests/chrome-body-layout-routing.mjs && node tests/chrome-render-bootstrap.mjs && node tests/chrome-render-routing.mjs",
+    "test:bridge-repair": "node tests/chatgpt-runtime.mjs && node tests/chatgpt-installation-status.mjs && node tests/chrome-background.mjs",
+    "test:browser": "node tests/chrome-actions-real-browser.mjs",
+    "test:browser-reliability": "node tests/chrome-fill-background.mjs && node tests/chrome-action-correctness.mjs && node tests/chrome-transport-reliability.mjs && node tests/chatgpt-handoff-diagnostics.mjs && node tests/chrome-background.mjs",
+    "test:browser-keyboard": "node tests/chrome-keyboard-real-browser.mjs",
+    "test:browser-images": "node tests/chrome-image-file-real-browser.mjs",
+    "test:browser-paste": "node tests/chrome-paste-real-browser.mjs",
+    "test:browser-video": "node tests/chrome-video-file-prepare.mjs && node tests/chrome-video-upload.mjs && node tests/chrome-video-file-input.mjs && node tests/chrome-open-shadow.mjs && node tests/chrome-snapshot-media-diagnostics.mjs",
+    "test:browser-csv": "node tests/chrome-csv-file-input.mjs",
+    "test:browser-popup": "node tests/chrome-popup-diagnostics-real-browser.mjs",
+    "test:browser-rendering": "node tests/chrome-render-bootstrap.mjs && node tests/chrome-render-routing.mjs"
   },
   "engines": {
     "node": ">=18"
   },
   "license": "MIT",
-  "author": "Alexander Rådahl Benz",
+  "author": "Alexander R\u00e5dahl Benz",
   "repository": {
     "type": "git",
     "url": "https://github.com/alexanderradahl/mac-developer-bridge.git"

@@ -101,9 +101,16 @@ Git, package managers, Vercel CLI, database CLIs, AppleScript, browser CLIs, bui
 | `chrome_tabs` | List tabs in the real signed-in Chrome profile without activating Chrome; scoped only when Strict approvals is on |
 | `chrome_open` | Lease an idle tab from the persistent `MDB` group and open a URL without creating a new tab |
 | `chrome_navigate` | Navigate an approved tab without selecting it |
-| `chrome_snapshot` | Read visible text and interactive elements from an approved tab |
+| `chrome_snapshot` | Read visible controls, focused element, image sources/dimensions and file-input metadata from an approved tab |
+| `chrome_reload_for_background_rendering` | Explicit saved-page reload with bounded rendering diagnostics or initialization fallback; preserves inactive-tab, URL, document and profile guards |
+| `chrome_background_rendering_status` | Read only the bounded receipt for that explicit rendering repair |
 | `chrome_click` | Click an element in an approved tab without foregrounding Chrome |
-| `chrome_fill` | Fill inputs, textareas, selects, or contenteditable fields in the background |
+| `chrome_drag` | Drag one explicit HTML draggable control to an approved target, with durable operation status |
+| `chrome_keypress` | Send one explicit non-text DOM key sequence without selecting Chrome, with durable operation status |
+| `chrome_fill` | Fill and verify the current editable control, with explicit blur commit and optional numeric normalization |
+| `chrome_paste_content` | Paste allowlisted HTML and plain text through one public editor clipboard event, with document/text guards and no insertion fallback |
+| `chrome_set_file_input` | Assign one explicit reviewed image to a pinned native file input; no picker, focus or implicit save |
+| `chrome_operation_status` | Read retained action lifecycle metadata after an uncertain result, without replaying the action |
 | `chrome_close` | Release an `MDB` workspace tab back to the idle pool, or close a non-workspace background tab |
 | `shell_exec` | Run any foreground shell command, optionally with cwd, env, stdin, timeout, and output cap |
 | `shell_start` | Start a detached long-running process |
@@ -120,6 +127,27 @@ Git, package managers, Vercel CLI, database CLIs, AppleScript, browser CLIs, bui
 | `codex_thread_list` | Search and page stored Codex threads |
 | `codex_thread_turns_list` | Page stored turns with full, summary, or omitted items |
 | `audit_tail` | Read the local bridge audit tail |
+
+
+### Bounded rich clipboard paste
+
+Use **chrome_paste_content** for an observed rich contenteditable root whose application supports ordinary clipboard paste. Supply a fresh expected_document_id, the snapshot's editableText as expected_text, explicit html and plain_text, mode "replace" or "append", and a stable operation_id. The text guard collapses every whitespace run to one space and trims the result; it detects changed words, but does not detect image, link or formatting changes with identical text.
+
+The bridge accepts HTML fragments containing only p, h2, h3, strong, em, br, ul, ol, li, blockquote, a, and img. Links permit quoted href and title; images permit quoted src, alt, and title. URLs must be HTTPS, without credentials, whitespace, backslashes, local hostnames, trailing-dot hostnames or literal IP addresses. Static URL validation is not a DNS provenance check. Other tags and attributes, malformed markup, comments, event handlers, styles and active formats are rejected. HTML is capped at 128,000 characters, each text field at 64,000, nesting at 24, and images at 40.
+
+Replace mode selects the current body without first deleting it. Append mode selects its end. The operation sends one synthetic ClipboardEvent with text/html and text/plain to the application's public paste handler. It never reads or writes the native clipboard, assigns innerHTML, invokes a private editor API, inserts a fallback copy, or clicks Save. A site without a compatible public paste handler may ignore the event; pasteDispatched, pasteDefaultPrevented and domChanged are evidence of separate facts, not saved application acceptance. Reconcile an uncertain operation before taking another action.
+
+Snapshots expose exact bounded editableText, a truncation flag, and a DOM-order outline of visible paragraphs, headings, emphasis, links and image metadata. Query strings are omitted from outline URLs. Across a snapshot, rich-editor detail is limited to ten roots, 64,000 characters of editableText and 200 outline nodes. Use a fresh saved-page readback to verify article structure and image order.
+
+Run the real ProseMirror persistence fixture with separately installed test dependencies:
+
+~~~sh
+MDB_BROWSER_TEST_PLAYWRIGHT=/absolute/test-deps/node_modules/playwright/index.mjs \
+MDB_BROWSER_TEST_NODE_MODULES=/absolute/test-deps/node_modules \
+MDB_BROWSER_TEST_CHANNEL=chrome npm run test:browser-paste
+~~~
+
+The fixture launches a new private headless profile, serves its own loopback application, intercepts its two exact image URLs without external network access, and verifies the editor model after an explicit server save and fresh reload. It never attaches to an owner profile.
 
 ### Background Chrome without stealing focus
 
@@ -161,6 +189,32 @@ A normal workflow is:
 4. `chrome_close` to return the workspace tab to its idle extension page and release the lease. Workspace release is local/grantless cleanup, so Strict-mode URL grants cannot strand a finished lease.
 
 Profile binding is always enforced. In relaxed mode the extension permits normal HTTP/HTTPS sites without a per-site grant. In Strict mode, each `chrome-background` approval is stored as its own mode-0600 file under `$DATA_DIR/chrome-background-grants/`, expires after at most 15 minutes, and is merged with other still-live approvals. Expired files are pruned automatically and URL patterns are enforced inside Chrome. Federated personal-browser providers keep their separate single-use behavior.
+
+
+
+### Selecting a reviewed image without a file picker (0.3.9)
+
+`chrome_snapshot` includes bounded `fileInputs` metadata, including hidden native inputs and their associated labels, plus visible `images` with their source and natural/rendered dimensions. It does not read selected paths or image bytes, and data-URL image bytes are omitted.
+
+Use `chrome_set_file_input` only for one explicit reviewed PNG, JPEG or WebP file of at most 1 MiB. Required arguments are `tab_id`, the exact unique `selector`, `expected_document_id` from a fresh snapshot, an absolute canonical `local_path`, `mime_type`, `expected_sha256`, and a unique `operation_id`. The file must be regular, contain no symlink path components, and match its extension, signature and reviewed digest. The browser re-verifies the payload, pins the observed document, and checks input acceptance, original node identity and deadlines.
+
+The action makes one ordinary FileList assignment and sends one synthetic input/change pair. It does not open a picker, focus, click, submit, retry, or call private application APIs. An upload handler can begin a network upload immediately when it sees the events; crop/Save controls still need separate observed actions. Returned assignment and event flags describe browser work, while `fileRetained` describes the final native control. Application acceptance and saved persistence require fresh provider readback. Reconcile an uncertain operation with `chrome_operation_status`; never replay it automatically.
+
+Upload audits whitelist metadata and redact the local path; image bytes are never retained in the audit, durable operation journal or upload result. The existing URL grants, profile binding, native transport bounds and extension permissions are unchanged.
+
+If the connected tool catalogue has not refreshed, `node scripts/mcp-call.mjs` accepts one ordinary JSON-RPC `tools/list` or `tools/call` request on stdin and invokes the local public MCP endpoint. It uses the configured local transport credential in-process, disallows redirects and performs no retries. It does not call the extension socket or alter approvals.
+
+#### Browser action results and timeout reconciliation (0.3.4)
+
+Pointer clicks carry a consistent mouse identity, click count, target coordinates and window view throughout the sequence. For text controls that ignore direct value-setter events, `chrome_fill` supports an explicit `input_strategy: "insert-text"` with `commit: "blur"`. This invokes the browser's text-editing command once; it does not fall back to another write or supply browser user activation. The default strategy remains `set-value`. Use `input_strategy: "text-input"` when a text input or textarea requires legacy `textInput` handling, such as React's `onBeforeInput`: cancelable intent is followed by one guarded native edit. The separate `click_strategy: "dom-click"` activates a control once without the default pointer/hover sequence. Both choices are explicit, preserve existing defaults, and never trigger an automatic retry or fallback.
+
+`chrome_snapshot` reads validity passively. It does not call validation methods or dispatch form events. `chrome_click` reports dispatched events and observed activation separately; an unrelated popup changing during mousedown does not suppress an ordinary button click.
+
+`chrome_fill` checks the current connected field after framework updates. Use `commit: "blur"` for a field that commits on losing focus. `normalization: "numeric"` is an explicit option for numeric input types or input modes that format `5` as `5.00`; ordinary text and identifiers keep exact comparison. Contenteditable checks preserve spaces and line breaks. Rejected or detached values are not silently written again. `submissionRequested`, `submissionObserved`, and `submissionBlocked` distinguish intent, the actual submit event, and browser validation. None proves a business change persisted; use a fresh page readback for that.
+
+Click, fill, open and navigate accept an optional `operation_id`. Reuse an ID only for the identical operation. The host records mutation dispatch before sending it to Chrome, deduplicates matching requests and rejects conflicting reuse. After a timeout, query `chrome_operation_status` using the returned ID. An operation can complete late. Missing, expired or unknown status is not proof that the action did not run, and must not trigger an automatic replay. Mutation metadata is bounded to 24 hours and 5,000 entries; passive reads use a separate short-lived memory budget. Page contents and field values are not stored in the journal, and fill values are redacted in every audit mode.
+
+`bridge_status` reports the loaded bridge hash, native-host build identity, extension release identity and connection generation. Check `backgroundChrome.operations.journalHealthy` as well as extension readiness: a damaged journal blocks mutations while passive reads remain available. See [the repair and regression guide](docs/browser-action-reliability.md) for the result contract, tests and reload verification.
 
 
 `chatgpt_extension_status` is deliberately read-only. It reports the installed ChatGPT Chrome extension version, the local `com.openai.codexextension` native-host registration, and—when a `chatgpt.com` tab is already open—the live status returned by OpenAI's own page bridge. MDB does **not** patch the OpenAI extension, add itself to the OpenAI native-host allowlist, expose arbitrary private OpenAI RPC calls, or programmatically open the ChatGPT side panel. The current ChatGPT extension does not declare `externally_connectable`; its side-panel open path also requires a trusted user gesture.
@@ -411,6 +465,10 @@ callback it will redirect to and asks for the bridge token, which is how it know
 the approval came from you. **Read the "Will redirect to" line before approving** —
 any `/connector/oauth/<token>` path is a valid ChatGPT connector, including one
 someone else created.
+
+Gemini's custom MCP connectors work the same way. Their callback is
+`https://oauth-redirect.googleusercontent.com/r/<token>`, again one per connector,
+and is accepted without setting `MAC_DEV_BRIDGE_OAUTH_REDIRECT_URIS`.
 
 Use a **named** Cloudflare tunnel. A quick tunnel's hostname changes on every start,
 and that hostname is the OAuth issuer — so a restart between discovery and callback
@@ -725,3 +783,50 @@ It does **not** remove the data directory, so these survive an uninstall — inc
 - `oauth-client-id`, `mcp-http.pid`, `cloudflared.pid`, `jobs/`, and the audit log
 
 Delete `~/Library/Application Support/MacDeveloperBridge` as well if you want the credentials gone. It also does not stop a running front end; run `scripts/disable.sh` first.
+
+### HTML drag controls
+
+`chrome_snapshot` exposes explicit HTML draggable controls with `draggable: true`. `chrome_drag` takes `tab_id`, unique `source_selector` and `target_selector`, optional `target_position` (`before`, `center`, or `after`), and a caller-owned `operation_id`. It uses one mouse hover/press initiation followed by an HTML5 drag sequence with a fresh empty DataTransfer; only the page supplies its own application data. The target must accept `dragover` before a drop is dispatched. It never retries, retargets a replaced element, supplies files, or falls back to pointer-only or foreground automation.
+
+The press is never replayed and never activates a click. An accepted dragstart ends the pointer stream with pointercancel; an ordinary cancelled press/start receives only the corresponding pointerup/mouseup while the original nodes and deadline are still valid. Replacement, disabling or expiry stops further dispatch. Separate press, drag-start, cleanup and drop flags survive public error diagnostics.
+
+Drag events are synthetic and do not create browser user activation. A successful dispatch is not evidence that the application saved its change. Read the page again and reload when appropriate. If a call times out or returns a target-change error after a drop, inspect `chrome_operation_status` and the page before any new action; `dropDispatched` and `dragEndDispatched` preserve that uncertainty. Native dialogs, file pickers and pointer-only drag widgets remain separate capabilities.
+
+
+### Explicit background keyboard actions
+
+`chrome_keypress` supports one `d`, arrow, `Enter`, `Space` or `Escape` key and optional distinct `Control`, `Meta`, `Shift` and `Alt` modifiers. Use a fresh `chrome_snapshot` to choose an exact unique target; snapshots report both `focused: true` on ordinary controls and a top-level `focusedElement.selector` for the actual DOM active element. A page can choose a focus target absent from the bounded interactive list.
+
+The action calls real DOM focus at most once for the initial target, verifies the captured node and document, and dispatches one untrusted keydown. After application callbacks, one keyup follows the current valid same-document active element without another focus call or selector lookup. A keydown prevented by the page may mean a shortcut was handled, so it does not suppress an otherwise valid keyup. If Chromium changes initial DOM focus while withholding focus/focusin in an unfocused document, the action completes only missing initial notifications. It does not complete focus events for an application-selected release target.
+
+Receipts distinguish focus attempts/completion, keydown/keyup dispatch, default prevention, focus changes and the explicit synthetic `keyEvents` trace. The trace excludes native browser events and application-created events. Dispatch is not application acceptance: read ordinary page state after each separate key, then verify persistence through a new document when appropriate. Original-node replacement, disablement, invalid focus or elapsed deadline stops the sequence with partial evidence. Use stable operation IDs and reconcile uncertainty; no automatic key replay or Escape recovery is performed.
+
+This is an application DOM action. It does not deliver hardware-trusted input, invoke browser/OS shortcuts, insert text, click, or submit a form on the operator's behalf. The page's own event handlers still run normally. Permissions and foreground approvals are unchanged.
+
+
+### Saved-page background layout recovery (0.2.25)
+
+Some sites wait for the initial `ResizeObserver(document.body)` callback before
+attaching dropdown handlers. A hidden tab can leave that callback pending, so a
+button is visible but has no menu behavior. `chrome_reload_for_background_layout`
+is an explicit compatibility action for this case, not an automatic fallback.
+It reloads one already saved, inactive MDB page using an exact URL/document guard,
+then supplies a bounded initial content-box notification measured from actual CSS
+geometry. It does not activate Chrome, spoof visibility, force animation frames,
+call private application methods, or add extension permissions. Save and verify
+any edits before using it; a reload discards unsaved work.
+
+Use `chrome_background_layout_status` to read the bridge-owned counters and verify
+that its temporary constructor has been restored. Native later resize callbacks
+continue normally. The bootstrap lasts ten seconds and is capped at 256 initial
+body observations; it is not a permanent background rendering engine. Full details,
+limits, tests and the observed Patreon workflow are in
+[Background layout compatibility](docs/browser-background-layout.md).
+
+If a long-lived connector still exposes the older schema, the existing public
+`scripts/mcp-call-stdio.mjs` client loads the installed source without restarting
+the shared bridge. Discover its current `tools/list` schema before invoking it.
+
+### Rendering-dependent background controls
+
+For a saved MDB page whose controls never initialize, see [the bounded rendering repair](docs/browser-background-rendering.md). It is explicit, short-lived and guarded, not an automatic reload or permission bypass. Provider readback is still required before claiming any reply or publication succeeded.
