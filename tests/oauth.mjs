@@ -747,11 +747,23 @@ try {
   assert.equal(wrongRedirect.json.error, "invalid_grant");
   ok("/token rejects a redirect_uri that differs from the authorization request");
 
-  const geminiFlow = await getCode(main, { redirect_uri: GEMINI_REDIRECT });
-  // getCode already asserts the code was sent to exactly this callback.
+  // Gemini's callback forwards onward, and Chrome applies the consent page's CSP
+  // form-action to every redirect hop, so a 302 is blocked after the code is spent.
+  // Approval must instead answer 200 with a page that navigates by meta refresh.
+  const geminiConsent = await consent(main, { redirect_uri: GEMINI_REDIRECT });
+  assert.equal(geminiConsent.res.status, 200);
+  const geminiApproved = await form(main, "/authorize", { rid: ridOf(geminiConsent.res.text), bearer: TOKEN });
+  assert.equal(geminiApproved.status, 200, `Gemini approval should be a continue page, got ${geminiApproved.status}`);
+  assert.equal(geminiApproved.headers.get("location"), null, "Gemini approval must not be a redirect");
+  const geminiRefresh = /<meta http-equiv="refresh" content="0;url=([^"]+)">/.exec(geminiApproved.text);
+  assert.ok(geminiRefresh, `Gemini continue page has no meta refresh: ${geminiApproved.text.slice(0, 400)}`);
+  const geminiLoc = new URL(geminiRefresh[1].replace(/&amp;/g, "&"));
+  assert.equal(geminiLoc.origin + geminiLoc.pathname, GEMINI_REDIRECT, "code went to an unexpected callback");
+  assert.equal(geminiLoc.searchParams.get("state"), geminiConsent.state, "state must round-trip");
+  assert.ok(geminiApproved.text.includes(`href="${geminiRefresh[1]}"`), "continue page must carry a fallback link");
   const geminiIssued = await exchange(main, {
-    code: geminiFlow.code,
-    code_verifier: geminiFlow.verifier,
+    code: geminiLoc.searchParams.get("code"),
+    code_verifier: geminiConsent.verifier,
     redirect_uri: GEMINI_REDIRECT,
   });
   assert.equal(geminiIssued.status, 200, `Gemini token exchange should succeed, got ${geminiIssued.status}`);

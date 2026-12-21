@@ -35,6 +35,10 @@
   `https://oauth-redirect.googleusercontent.com/r/<token>`, without extra configuration.
   Gemini mints a token per connector, so it is validated by shape like ChatGPT's:
   parsed, then compared against the canonical form, never by prefix.
+- Return a short continue page (meta refresh plus a link) instead of a 302 after
+  approving a Gemini connector. Google's callback forwards onward, and Chrome applies
+  the consent page's CSP `form-action` to every redirect hop, so the 302 was blocked
+  after the single-use code had been issued.
 
 ### Inactive-tab form commits (bridge 0.3.4 / extension 0.2.15)
 

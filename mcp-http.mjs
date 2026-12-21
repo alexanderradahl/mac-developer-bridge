@@ -977,7 +977,27 @@ async function authorizePost(req, res) {
   // success status line.
   const params = { code, iss: areq.iss };
   if (areq.state !== null) params.state = areq.state;
+  if (isGeminiCallback(areq.redirectUri)) return continueTo(res, areq.redirectUri, params);
   return redirectTo(res, areq.redirectUri, params);
+}
+
+/// Hand the code to a callback that itself redirects onward, via a page instead of
+/// a 302.
+///
+/// Chrome checks CSP form-action against EVERY hop of a form submission's redirect
+/// chain. Google's oauth-redirect service forwards the code to another Google host
+/// that is not in form-action, so a 302 here was blocked after the code had been
+/// issued and spent the single-use approval: observed as a CSP violation, then
+/// "This approval link expired" on the retry. A meta refresh starts a new
+/// navigation that form-action does not govern, so the onward hop is untouched and
+/// the consent page's policy stays as narrow as before. The link is the fallback
+/// for a browser with meta refresh disabled.
+function continueTo(res, literal, params) {
+  const query = new URLSearchParams(params).toString();
+  const location = htmlEscape(literal + (literal.includes("?") ? "&" : "?") + query);
+  const html = pageHtml("Approved", `<h1>Approved</h1><p>Returning to your client. <a href="${location}">Continue</a> if nothing happens.</p>`)
+    .replace("</head>", `<meta http-equiv="refresh" content="0;url=${location}"></head>`);
+  return sendHtml(res, 200, html);
 }
 
 // Lenient by design. No verbatim capture of a real ChatGPT POST /token exists,
