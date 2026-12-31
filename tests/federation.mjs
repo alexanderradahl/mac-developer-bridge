@@ -15,6 +15,7 @@ import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
 import { createFederation, parseProviderRegistry, __testing } from "../lib/federation.mjs";
+import "./federation-stdout.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const bridgePath = path.resolve(here, "..", "bridge.mjs");
